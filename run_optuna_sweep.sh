@@ -33,6 +33,7 @@ GPUS=""
 WORKERS_PER_GPU=2
 TRIALS_PER_WORKER=15
 MAX_EPOCHS=30
+MIN_EPOCHS=20
 OBJECTIVE="composite"
 NUM_WORKERS=4
 CONFIG_DATA=""
@@ -45,6 +46,7 @@ while [[ $# -gt 0 ]]; do
     --workers_per_gpu)   WORKERS_PER_GPU="$2"; shift 2;;
     --trials_per_worker) TRIALS_PER_WORKER="$2"; shift 2;;
     --max_epochs)        MAX_EPOCHS="$2"; shift 2;;
+    --min_epochs)        MIN_EPOCHS="$2"; shift 2;;
     --objective)         OBJECTIVE="$2"; shift 2;;
     --num_workers)       NUM_WORKERS="$2"; shift 2;;
     --config_data)       CONFIG_DATA="$2"; shift 2;;
@@ -114,7 +116,7 @@ echo "   Python            : $PY"
 echo "   GPUs              : ${GPU_LIST[*]}"
 echo "   Workers / GPU     : $WORKERS_PER_GPU  (total parallel workers: $TOTAL_WORKERS)"
 echo "   Trials / worker   : $TRIALS_PER_WORKER  (total trials: $TOTAL_TRIALS)"
-echo "   Max epochs / trial: $MAX_EPOCHS  (Hyperband prunes weak trials at ep 5/15)"
+echo "   Max epochs / trial: $MAX_EPOCHS  (MedianPruner warmup: epoch $MIN_EPOCHS)"
 echo "   Objective         : $OBJECTIVE"
 echo "   Logs              : $SWEEP_DIR/logs/"
 echo "================================================================"
@@ -131,6 +133,7 @@ for gpu in "${GPU_LIST[@]}"; do
       --study "$STUDY" \
       --n_trials "$TRIALS_PER_WORKER" \
       --max_epochs "$MAX_EPOCHS" \
+      --min_epochs "$MIN_EPOCHS" \
       --objective "$OBJECTIVE" \
       --num_workers "$NUM_WORKERS" \
       --seed "$seed" \

@@ -315,7 +315,10 @@ def main():
     parser.add_argument("--config_data", type=str, default=None, help="Optional config_data.yaml section override")
     parser.add_argument("--n_trials", type=int, default=15, help="Trials to run in this worker process")
     parser.add_argument("--max_epochs", type=int, default=30, help="Max train epochs per trial (default 30)")
-    parser.add_argument("--min_epochs", type=int, default=5, help="Hyperband min_resource (first val epoch = 5)")
+    parser.add_argument("--min_epochs", type=int, default=20,
+                        help="Pruning warmup epoch: trials are never pruned before this epoch (default 20)")
+    parser.add_argument("--pruner_startup_trials", type=int, default=6,
+                        help="Completed trials required before MedianPruner starts pruning (default 6)")
     parser.add_argument("--objective", type=str, default="composite", choices=["composite", "dice", "neg_loss"],
                         help="composite = DICE - 0.5*LPIPS (default), dice = VAL_EVAL DICE, neg_loss = -VAL_EVAL LOSS")
     parser.add_argument("--num_workers", type=int, default=4,
@@ -333,8 +336,10 @@ def main():
     sampler = optuna.samplers.TPESampler(
         seed=cmd.seed, multivariate=True, group=True, constant_liar=True
     )
-    pruner = optuna.pruners.HyperbandPruner(
-        min_resource=cmd.min_epochs, max_resource=cmd.max_epochs, reduction_factor=3
+    pruner = optuna.pruners.MedianPruner(
+        n_startup_trials=cmd.pruner_startup_trials,
+        n_warmup_steps=cmd.min_epochs,
+        interval_steps=5,
     )
 
     study = optuna.create_study(
