@@ -62,7 +62,7 @@ def main():
     parser = argparse.ArgumentParser(description="Analyze a GAP-INR Optuna sweep study")
     parser.add_argument("--study", type=str, default="gapinr_omega_arch")
     parser.add_argument("--sweep_root", type=str, default=os.path.join(REPO_ROOT, "runs", "optuna_sweeps"))
-    parser.add_argument("--base_config", type=str, default=os.path.join(REPO_ROOT, "configs", "config_model_attention_harmonized_aug.yaml"))
+    parser.add_argument("--base_config", type=str, default=os.path.join(REPO_ROOT, "configs", "config_model_attention_aug.yaml"))
     parser.add_argument("--config_data", type=str, default=None)
     parser.add_argument("--top_k", type=int, default=10)
     parser.add_argument("--export_best", type=str, default=None, help="Optional output YAML path for best trial")

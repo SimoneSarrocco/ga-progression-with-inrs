@@ -238,7 +238,7 @@ def load_base_args(config_model_path: str, config_data_override: str | None) -> 
         args_model = yaml.safe_load(f)
     with open(os.path.join(REPO_ROOT, "configs", "config_data.yaml"), "r") as f:
         all_data = yaml.safe_load(f)
-    cfg_data_name = config_data_override or args_model.get("config_data", "faf_ga_twovar_wktemporal_512_harmonized")
+    cfg_data_name = config_data_override or args_model.get("config_data", "faf_ga_twovar_wktemporal_512_globalnorm")
     args_model["config_data"] = cfg_data_name
     args_data = {"dataset": copy.deepcopy(all_data[cfg_data_name])}
     args = {**args_data, **args_model}
@@ -298,7 +298,7 @@ def main():
     parser = argparse.ArgumentParser(description="Multi-GPU Optuna architecture & augmentation sweep for GAP-INR")
     parser.add_argument("--study", type=str, default="gapinr_omega_arch", help="Optuna study name")
     parser.add_argument("--sweep_root", type=str, default=os.path.join(REPO_ROOT, "runs", "optuna_sweeps"))
-    parser.add_argument("--base_config", type=str, default=os.path.join(REPO_ROOT, "configs", "config_model_attention_harmonized_aug.yaml"))
+    parser.add_argument("--base_config", type=str, default=os.path.join(REPO_ROOT, "configs", "config_model_attention_aug.yaml"))
     parser.add_argument("--config_data", type=str, default=None, help="Optional config_data.yaml section override")
     parser.add_argument("--n_trials", type=int, default=15, help="Trials to run in this worker process")
     parser.add_argument("--max_epochs", type=int, default=30, help="Max train epochs per trial (default 30)")

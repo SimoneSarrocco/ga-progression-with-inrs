@@ -1139,8 +1139,16 @@ def load_2d_modality(path: str, is_seg: bool, patient_stats: dict = None, mod_in
     else:
         data = data.astype(np.float32)
         norm_type = args.get('dataset', {}).get('normalize_values', 'minmax') if args is not None else 'minmax'
-        if norm_type == 'healthy_quantile':
-            return healthy_quantile_normalize(data)
+        if norm_type == 'minmax_global':
+            gstats = args.get('dataset', {}).get('global_norm_stats') if args is not None else None
+            if gstats is not None and 'min' in gstats and 'max' in gstats:
+                mn_arr = np.asarray(gstats['min'], dtype=np.float32).reshape(-1)
+                mx_arr = np.asarray(gstats['max'], dtype=np.float32).reshape(-1)
+                i = mod_index if 0 <= mod_index < mn_arr.size else 0
+                mn, mx = float(mn_arr[i]), float(mx_arr[i])
+                if mx > mn:
+                    return np.clip((data - mn) / (mx - mn), 0.0, 1.0).astype(np.float32)
+                return np.zeros_like(data)
         if norm_type == 'minmax_patient_robust':
             p1, p99 = np.percentile(data, [1, 99])
             if p99 > p1:
@@ -1375,30 +1383,6 @@ def log_loss(loss, epoch, split, log=True, tb_writer=None, global_step=None):
         tb_writer.flush()
 
 
-def healthy_quantile_normalize(arr: np.ndarray, q_lo: float = 40.0, q_hi: float = 90.0,
-                               t_lo: float = 0.45, t_hi: float = 0.70) -> np.ndarray:
-    """
-    Per-visit healthy-retina quantile intensity harmonization into [0, 1].
-    Maps foreground (arr > 0) percentiles [q_lo, q_hi] linearly onto [t_lo, t_hi] and clips to [0, 1].
-    q_lo=40 sits strictly above even large GA lesions (~30% max FOV area) and q_hi=90 sits below
-    saturated vessel/border hot-spots; [0.45, 0.70] (spread 0.25) matches OMEGA's natural median
-    p90-p40=0.253 (~0.98x contrast stretch, ~1% clipping) for fair apples-to-apples PSNR/SSIM
-    while cutting within-eye brightness drift ~6.5x with zero cross-visit leakage.
-    """
-    arr = np.asarray(arr, dtype=np.float32)
-    fg = arr[arr > 0]
-    if fg.size == 0:
-        fg = arr.ravel()
-    if fg.size == 0:
-        return np.zeros_like(arr, dtype=np.float32)
-    p_lo, p_hi = np.percentile(fg, [q_lo, q_hi])
-    scale = float(p_hi - p_lo)
-    if scale < 1e-6:
-        return _minmax(arr).astype(np.float32)
-    out = t_lo + (arr - float(p_lo)) / scale * (t_hi - t_lo)
-    return np.clip(out, 0.0, 1.0).astype(np.float32)
-
-
 def normalize_intensities(values, norm_type, has_seg=True, reconstruction_indices=None):
     """Normalise reconstruction channels independently, leaving segmentation targets unchanged."""
     values = np.clip(values, 0, None)
@@ -1410,9 +1394,6 @@ def normalize_intensities(values, norm_type, has_seg=True, reconstruction_indice
         denom = v_max - v_min
         denom[denom == 0] = 1.0
         values[..., reconstruction_indices] = (values_mod - v_min) / denom
-    elif norm_type == 'healthy_quantile':
-        for c in reconstruction_indices:
-            values[..., c] = healthy_quantile_normalize(values[..., c])
     elif norm_type == 'zscore':
         values_mod = values[..., reconstruction_indices]
         v_mean, v_std = values_mod.mean(axis=0), values_mod.std(axis=0)

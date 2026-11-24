@@ -1,15 +1,19 @@
-# Baseline GAP-INR (no spatial attention) with:
-#   1) Healthy-retina quantile intensity harmonization (faf_ga_twovar_wktemporal_512_harmonized)
-#      + renormalize_output: false
-#   2) Trajectory-consistent virtual-eye augmentation (dedicated latent per virtual eye)
-# Use to ablate Harmonized+Aug cleanly against config_model_attention_harmonized_aug.yaml.
+# OMEGA FAF+GA with:
+#   1) Training-set global min-max normalization (faf_ga_twovar_wktemporal_512_globalnorm)
+#   2) Trajectory-consistent virtual-eye augmentation (dedicated latent grid per virtual eye)
+#   3) Scale-preserving LatentSpatialAttention (+SRA) + gradient clipping + batch_size=4
+#
+# Full pipeline:
+#   ./run_pipeline.sh --config_model configs/config_model_attention_aug.yaml
+# Or training only:
+#   python run.py --config_model configs/config_model_attention_aug.yaml
 
 # --------- Logging ---------
 logging: False
-output_dir: ./runs/faf_ga_harmonized_aug
+output_dir: ./runs/faf_ga_attention_aug
 wandb_entity:
 project_name: GAP-INR
-config_data: faf_ga_twovar_wktemporal_512_harmonized
+config_data: faf_ga_twovar_wktemporal_512_globalnorm
 
 # --------- Device ---------
 device: cuda
@@ -34,14 +38,14 @@ data_augmentation:
   activate: true
   mode: 'virtual_eyes'
   virtual_eyes:
-    n_copies: 4
+    n_copies: 4                       # 4 geometric copies (copy 1 = pure hflip OD<->OS)
     hflip_first: true
     hflip_p: 0.5
     vflip_p: 0.3
     max_rot_deg: 15.0
     max_shift_frac: 0.05
     scale_range: [0.95, 1.05]
-    rebaseline_subtrajectories: true
+    rebaseline_subtrajectories: true  # +1 virtual eye starting from V2 (weeks re-zeroed)
 
 # --------- Optimiser ---------
 optimizer:
@@ -81,9 +85,18 @@ inr_decoder:
   cnn_kernel_size: 0
   latent_dim: [256, 32, 32]
   latent_attention:
-    activate: false
+    activate: true
+    num_layers: 1
+    num_heads: 8
+    ffn_mult: 2.0
+    dropout: 0.0
+    use_ffn: false
+    use_pos_embed: true
+    residual_scale: 0.5
   channel_recalibration:
     activate: false
+    reduction: 8
+    max_delta: 0.2
   in_dim: 2
   cond_dims: 1
   cond_encoding: 'raw'
@@ -98,7 +111,7 @@ inr_decoder:
   time_mlp_out: 16
   time_mlp_layers: 2
   out_dim: [1, 2]
-  renormalize_output: false
+  renormalize_output: false         # keep consistent global training-set [0, 1] scale
   seg_threshold: 0.5
   seg_postprocess:
     activate: false

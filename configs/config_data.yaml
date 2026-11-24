@@ -132,25 +132,25 @@ faf_ga_twovar_wktemporal_512_to256:
   sampling_bbox: null
   metric_resize: [256, 256]
 
-# HARMONIZED OMEGA FAF+GA (healthy-retina quantile normalization [p40, p90] -> [0.45, 0.70]).
-# Equalizes healthy retinal brightness across visits & patients at natural ~1.0x contrast with zero leakage.
-faf_ga_twovar_wktemporal_512_harmonized: &faf_ga_harmonized
+# GLOBAL MIN-MAX OMEGA FAF+GA (min/max computed across the entire real training set, applied
+# identically to train, val, and test with zero leakage).
+faf_ga_twovar_wktemporal_512_globalnorm: &faf_ga_globalnorm
   <<: *faf_ga
-  normalize_values: 'healthy_quantile'
+  normalize_values: 'minmax_global'
   train_coordinates_per_visit: 60000
   crop_before_resize: [620, 620]
   world_bbox: [512, 512]
   sampling_bbox: null
 
-faf_ga_twovar_wktemporal_620_harmonized:
-  <<: *faf_ga_harmonized
+faf_ga_twovar_wktemporal_620_globalnorm:
+  <<: *faf_ga_globalnorm
   train_coordinates_per_visit: 0
   crop_before_resize: null
   world_bbox: [620, 620]
   sampling_bbox: [620, 620]
 
-faf_ga_twovar_wktemporal_512_to256_harmonized:
-  <<: *faf_ga_harmonized
+faf_ga_twovar_wktemporal_512_to256_globalnorm:
+  <<: *faf_ga_globalnorm
   train_coordinates_per_visit: 0
   metric_resize: [256, 256]
 

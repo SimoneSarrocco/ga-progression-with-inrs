@@ -469,6 +469,35 @@ class Data(Dataset):
         'minmax_patient_robust' (option 1) is purely per-visit and needs NO precomputation here.
         """
         norm_type = self.args['dataset'].get('normalize_values')
+        if norm_type == 'minmax_global':
+            # Compute global (min, max) ONCE across the REAL training set visits and store in
+            # self.args['dataset']['global_norm_stats'] so train, val, test, load_2d_modality,
+            # and saved checkpoints all apply the exact same training-set scaling (zero leakage).
+            if self.split == 'train' or 'global_norm_stats' not in self.args['dataset']:
+                recon_keys = reconstruction_modalities(self.args)
+                n_mod = len(recon_keys)
+                g_min = np.full(n_mod, np.inf, dtype=np.float64)
+                g_max = np.full(n_mod, -np.inf, dtype=np.float64)
+                src_df = self.df[self.df['aug_id'] == 0] if 'aug_id' in self.df.columns else self.df
+                for _, row in src_df.iterrows():
+                    try:
+                        mods = self.load_modalities(row.to_dict())
+                        for i in range(n_mod):
+                            data = mods[recon_keys[i]].get_fdata()
+                            g_min[i] = min(g_min[i], float(np.min(data)))
+                            g_max[i] = max(g_max[i], float(np.max(data)))
+                    except Exception as e:
+                        print(f"Warning: Could not load visit for global stats: {e}")
+                g_min[np.isinf(g_min)] = 0.0
+                g_max[np.isinf(g_max)] = 1.0
+                self.args['dataset']['global_norm_stats'] = {
+                    'min': [float(x) for x in g_min],
+                    'max': [float(x) for x in g_max],
+                }
+                print(f"[{self.split}] Global training-set min-max stats ({len(src_df)} visits): "
+                      f"min={self.args['dataset']['global_norm_stats']['min']}, "
+                      f"max={self.args['dataset']['global_norm_stats']['max']}")
+            return
         if norm_type not in ('minmax_patient', 'ref_match'):
             return
 
@@ -916,7 +945,14 @@ class Data(Dataset):
             recon_idcs = [self.modality_keys.index(key) for key in reconstruction_modalities(self.args)]
             has_seg = segmentation_modality(self.args) is not None
 
-            if norm_type == 'minmax_patient' and hasattr(self, 'patient_stats'):
+            if norm_type == 'minmax_global' and 'global_norm_stats' in self.args['dataset']:
+                gstats = self.args['dataset']['global_norm_stats']
+                values_mod = values[..., recon_idcs]
+                v_min = np.asarray(gstats['min'], dtype=np.float32)
+                v_max = np.asarray(gstats['max'], dtype=np.float32)
+                denom = np.where((v_max - v_min) <= 0, 1.0, (v_max - v_min)).astype(np.float32)
+                values[..., recon_idcs] = np.clip((values_mod - v_min) / denom, 0.0, 1.0)
+            elif norm_type == 'minmax_patient' and hasattr(self, 'patient_stats'):
                 stats = self.patient_stats[sub_id]
                 values_mod = values[..., recon_idcs]
                 v_min = stats['min'].astype(np.float32)
