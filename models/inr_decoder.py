@@ -129,7 +129,9 @@ class INR_Decoder(nn.Module):
                             shared_output_layer=args_inr.get('shared_output_layer', False),
                             channel_recal_activate=channel_recal_activate,
                             channel_recal_reduction=channel_recal_reduction,
-                            channel_recal_max_delta=channel_recal_max_delta)
+                            channel_recal_max_delta=channel_recal_max_delta,
+                            cond_modulated_layers=args_inr.get('cond_modulated_layers', None),
+                            spatial_lat_size=args_inr['latent_dim'][0])
 
     def encode_latent_grids(self, latent_grids):
         """Apply CNN modulator and optional spatial self-attention to active latent grids."""

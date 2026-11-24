@@ -52,6 +52,8 @@ def export_best_config(study: optuna.Study, base_config_path: str, config_data: 
     }
     if config_data:
         out["config_data"] = config_data
+    elif best_t.params.get("use_age") is False and out.get("config_data") == "faf_ga_twovar_wktemporal_512_globalnorm":
+        out["config_data"] = "faf_ga_wkonly_512_globalnorm"
 
     with open(out_yaml, "w") as f:
         yaml.safe_dump(out, f, sort_keys=False)
@@ -103,6 +105,8 @@ def main():
             "CRA": t.params.get("cra_activate", False),
             "head": t.params.get("output_head"),
             "cond": t.params.get("cond_encoding"),
+            "age": t.params.get("use_age", True),
+            "t_scope": t.params.get("cond_mod_scope", "all"),
             "aug": t.params.get("aug_mode"),
         })
     df = pd.DataFrame(rows).sort_values("obj", ascending=False)

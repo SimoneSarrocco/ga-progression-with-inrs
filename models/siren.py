@@ -9,12 +9,14 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 class SineLayer(nn.Module):
     def __init__(self, in_feat, lat_feat, out_feat, bias=True, is_first=False, omega=30,
-                 channel_recal=False, channel_recal_reduction=8, channel_recal_max_delta=0.2):
+                 channel_recal=False, channel_recal_reduction=8, channel_recal_max_delta=0.2,
+                 lat_slice=None):
         super().__init__()
         self.omega = omega
         self.is_first = is_first
         self.in_features = in_feat
         self.out_features = out_feat
+        self.lat_slice = lat_slice  # None -> full latent/cond vector; slice -> subset (e.g. static z_i only)
         self.linear = nn.Linear(in_feat, out_feat, bias=bias)
         self.linear_lats = nn.Linear(lat_feat, out_feat * 2, bias=bias) if lat_feat > 0 else None
         self.channel_recal = (
@@ -38,13 +40,14 @@ class SineLayer(nn.Module):
         input: (coords, latent_vec)
         """
         intermed = self.linear(input[0])
+        lat_in = input[1] if (input[1] is None or self.lat_slice is None) else input[1][..., self.lat_slice]
         if self.linear_lats is not None:
-            lats = self.linear_lats(input[1])
+            lats = self.linear_lats(lat_in)
             out = torch.sin((self.omega * intermed * lats[..., :self.out_features]) + lats[..., self.out_features:])
         else:
             out = torch.sin(self.omega * intermed)
         if self.channel_recal is not None:
-            out = self.channel_recal(out, input[1])
+            out = self.channel_recal(out, lat_in)
         return out, input[1]
 
 
@@ -55,23 +58,41 @@ class Siren(nn.Module):
                  seg_head_num_layers=0, seg_head_hidden_size=0, seg_head_use_last_features=False,
                  seg_branch_activate=False, seg_branch_num_layers=2, seg_branch_hidden_size=256,
                  seg_branch_layer=-1, seg_branch_modulate=True, shared_output_layer=False,
-                 channel_recal_activate=False, channel_recal_reduction=8, channel_recal_max_delta=0.2):
+                 channel_recal_activate=False, channel_recal_reduction=8, channel_recal_max_delta=0.2,
+                 cond_modulated_layers=None, spatial_lat_size=None):
     # def __init__(self, in_size, lat_size, out_size, hidden_size, num_layers, omega_0, omega_start, omega_end, schedule_type,
     #             outermost_linear, modulated_layers):
         super().__init__()
-        l_in_mod = 0 in modulated_layers
         omegas = get_omega_schedule(omega_0, omega_start, omega_end, num_layers, schedule_type)
-        self.net = [SineLayer(in_size, lat_size * l_in_mod, hidden_size, is_first=True, omega=omegas[0],
+
+        def _layer_lat_spec(layer_idx):
+            use_z = layer_idx in modulated_layers
+            if cond_modulated_layers is None or spatial_lat_size is None:
+                return (lat_size if use_z else 0), None
+            use_c = layer_idx in cond_modulated_layers
+            cond_dim = lat_size - spatial_lat_size
+            if use_z and use_c:
+                return lat_size, None
+            if use_z and not use_c:
+                return spatial_lat_size, slice(0, spatial_lat_size)
+            if (not use_z) and use_c and cond_dim > 0:
+                return cond_dim, slice(spatial_lat_size, lat_size)
+            return 0, None
+
+        lf0, sl0 = _layer_lat_spec(0)
+        self.net = [SineLayer(in_size, lf0, hidden_size, is_first=True, omega=omegas[0],
                               channel_recal=channel_recal_activate,
                               channel_recal_reduction=channel_recal_reduction,
-                              channel_recal_max_delta=channel_recal_max_delta)]
+                              channel_recal_max_delta=channel_recal_max_delta,
+                              lat_slice=sl0)]
         self.hidden_size = hidden_size
         for i in range(num_layers):
-            l_in_mod = (i+1) in modulated_layers
-            self.net.append(SineLayer(hidden_size, lat_size * l_in_mod, hidden_size, is_first=False, omega=omegas[i+1],
+            lfi, sli = _layer_lat_spec(i + 1)
+            self.net.append(SineLayer(hidden_size, lfi, hidden_size, is_first=False, omega=omegas[i+1],
                                       channel_recal=channel_recal_activate,
                                       channel_recal_reduction=channel_recal_reduction,
-                                      channel_recal_max_delta=channel_recal_max_delta))
+                                      channel_recal_max_delta=channel_recal_max_delta,
+                                      lat_slice=sli))
 
         # if outermost_linear:
         #    self.final_linear = nn.Linear(hidden_size+lat_size, out_size, bias=True)

@@ -154,6 +154,13 @@ faf_ga_twovar_wktemporal_512_to256_globalnorm:
   train_coordinates_per_visit: 0
   metric_resize: [256, 256]
 
+# Same as faf_ga_twovar_wktemporal_512_globalnorm but conditioned ONLY on weeks_from_baseline (no AgeatVisit).
+faf_ga_wkonly_512_globalnorm:
+  <<: *faf_ga_globalnorm
+  conditions:
+    AgeatVisit: false
+    weeks_from_baseline: true
+
 
 # MACUSTAR reconstruction-only registered FAF. Paths and patient-wise splits come from the validated
 # survival metadata, but no event/censoring labels are loaded. Full 768x768 FOV -> 512 grid.

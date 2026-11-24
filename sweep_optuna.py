@@ -70,17 +70,25 @@ def suggest_trial_config(trial: optuna.Trial, base_args: dict, max_epochs: int) 
     opt = args["optimizer"]
     ds = args["dataset"]
 
-    # ---- 1. SIREN width, depth & FiLM modulation scope ----
+    # ---- 1. SIREN width, depth & decoupled spatial vs. temporal FiLM modulation scope ----
     hidden_size = trial.suggest_categorical("hidden_size", [256, 384, 512])
     num_hidden = trial.suggest_int("num_hidden_layers", 4, 8)
     mod_scope = trial.suggest_categorical("mod_scope", ["all", "last_half"])
+    cond_mod_scope = trial.suggest_categorical("cond_mod_scope", ["all", "last_half", "last_2"])
     inr["hidden_size"] = int(hidden_size)
     inr["num_hidden_layers"] = int(num_hidden)
+    n_trunk = num_hidden + 1
     if mod_scope == "all":
-        inr["modulated_layers"] = list(range(num_hidden + 1))
+        inr["modulated_layers"] = list(range(n_trunk))
     else:
-        start = max(1, (num_hidden + 1) // 2)
-        inr["modulated_layers"] = list(range(start, num_hidden + 1))
+        inr["modulated_layers"] = list(range(max(1, n_trunk // 2), n_trunk))
+
+    if cond_mod_scope == "all":
+        inr["cond_modulated_layers"] = None  # follow modulated_layers (original behavior)
+    elif cond_mod_scope == "last_half":
+        inr["cond_modulated_layers"] = list(range(max(1, n_trunk // 2), n_trunk))
+    else:  # last_2: keep early/mid layers strictly static (z_i only), inject time in last 2 layers
+        inr["cond_modulated_layers"] = list(range(max(1, n_trunk - 2), n_trunk))
 
     # ---- 2. Latent geometry: 3D spatial grid [C, H, W] vs. 1D global vector [C, 1, 1] ----
     latent_type = trial.suggest_categorical("latent_type", ["grid_3d", "vec_1d"])
@@ -162,7 +170,9 @@ def suggest_trial_config(trial: optuna.Trial, base_args: dict, max_epochs: int) 
         inr["seg_branch"]["num_layers"] = int(trial.suggest_categorical("seg_branch_num_layers", [1, 2]))
         inr["seg_branch"]["hidden_size"] = int(trial.suggest_categorical("seg_branch_hidden_size", [256, 384]))
 
-    # ---- 6. FiLM conditioning encoding & embedding dimension ----
+    # ---- 6. FiLM conditioning variables (drop AgeatVisit?), encoding & embedding dimension ----
+    use_age = trial.suggest_categorical("use_age", [True, False])
+    ds["conditions"] = {"AgeatVisit": bool(use_age), "weeks_from_baseline": True}
     cond_enc = trial.suggest_categorical("cond_encoding", ["raw", "fourier", "mlp", "mlp_separate"])
     inr["cond_encoding"] = cond_enc
     if cond_enc == "raw":
@@ -258,6 +268,7 @@ def enqueue_reference_baseline(study: optuna.Study):
         "hidden_size": 384,
         "num_hidden_layers": 7,
         "mod_scope": "all",
+        "cond_mod_scope": "all",
         "latent_type": "grid_3d",
         "latent_grid": 32,
         "latent_c_3d": 256,
@@ -267,6 +278,7 @@ def enqueue_reference_baseline(study: optuna.Study):
         "cra_activate": False,
         "output_head": "separated_linear",
         "seg_head_use_last_features": True,
+        "use_age": True,
         "cond_encoding": "raw",
         "aug_mode": "virtual_eyes",
         "aug_n_copies": 4,
