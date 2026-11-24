@@ -152,7 +152,10 @@ class ModelBuilder:
 
     def _should_save_figures(self, epoch, split):
         """Gate heavy matplotlib figure rendering/saving (disk + TB) on log_images_every during
-        training; always enabled for test split and standalone evaluate.py runs."""
+        training; always enabled for test split and standalone evaluate.py runs (unless explicitly
+        disabled via args['_disable_figures'], e.g. during Optuna HPO trials)."""
+        if self.args.get('_disable_figures', False):
+            return False
         if split == 'test' or not getattr(self, '_in_training_loop', False):
             return True
         return self._images_enabled_this_epoch(epoch)
@@ -624,7 +627,10 @@ class ModelBuilder:
         if selection_metric == 'dice' and not has_seg:
             raise ValueError("Dice checkpoint selection requires a segmentation output; use 'loss'.")
 
-        is_train_eval_epoch = (epoch_train + 1) % train_eval_every == 0 or (epoch_train + 1) == self.args['epochs']['train']
+        is_train_eval_epoch = (
+            train_eval_every > 0 and
+            ((epoch_train + 1) % train_eval_every == 0 or (epoch_train + 1) == self.args['epochs']['train'])
+        )
         is_val_epoch = ((epoch_train + 1) % self.args['validate_every'] == 0 or (epoch_train + 1) == self.args['epochs']['train']) and validation_cfg.get('activate', True)
 
         if not (is_train_eval_epoch or is_val_epoch):

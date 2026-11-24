@@ -226,9 +226,10 @@ def suggest_trial_config(trial: optuna.Trial, base_args: dict, max_epochs: int) 
         "save_individual_plots_final": False, "max_individual_plots": 0,
     }
     args["validation"]["activate"] = True
-    args["validation"]["train_eval_every"] = 9999   # skip dense train-eye renders during HPO
+    args["validation"]["train_eval_every"] = 0      # skip dense train-eye renders during HPO
     args["validation"]["log_images_every"] = 9999
     args["validation"]["holdout_strategy"] = "last"
+    args["_disable_figures"] = True                 # skip all matplotlib renders even on final epoch
 
     return args
 
