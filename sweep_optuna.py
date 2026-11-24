@@ -305,6 +305,8 @@ def main():
     parser.add_argument("--min_epochs", type=int, default=5, help="Hyperband min_resource (first val epoch = 5)")
     parser.add_argument("--objective", type=str, default="composite", choices=["composite", "dice", "neg_loss"],
                         help="composite = DICE - 0.5*LPIPS (default), dice = VAL_EVAL DICE, neg_loss = -VAL_EVAL LOSS")
+    parser.add_argument("--num_workers", type=int, default=4,
+                        help="DataLoader workers per Optuna process (default 4 to avoid CPU/IO thrash with multi-worker GPUs)")
     parser.add_argument("--keep_trial_dirs", action="store_true", help="Keep per-trial output dirs after trial finishes")
     parser.add_argument("--seed", type=int, default=1927)
     cmd = parser.parse_args()
@@ -315,7 +317,9 @@ def main():
     journal_path = os.path.join(sweep_dir, "journal.log")
 
     storage = JournalStorage(JournalFileBackend(journal_path))
-    sampler = optuna.samplers.TPESampler(seed=cmd.seed, multivariate=True, group=True)
+    sampler = optuna.samplers.TPESampler(
+        seed=cmd.seed, multivariate=True, group=True, constant_liar=True
+    )
     pruner = optuna.pruners.HyperbandPruner(
         min_resource=cmd.min_epochs, max_resource=cmd.max_epochs, reduction_factor=3
     )
@@ -337,6 +341,7 @@ def main():
 
         args = suggest_trial_config(trial, base_args, max_epochs=cmd.max_epochs)
         args["output_dir"] = trial_dir
+        args["num_workers"] = int(cmd.num_workers)
 
         # Save resolved trial config (without non-serializable callback)
         with open(os.path.join(trial_dir, "config_trial.yaml"), "w") as f:
