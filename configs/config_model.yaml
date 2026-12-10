@@ -15,6 +15,9 @@ output_dir: ./runs/faf_ga  # run dirs (checkpoints, reconstructions, TB logs, me
 wandb_entity:
 project_name: GAP-INR
 config_data: faf_ga_twovar_wktemporal_512  # dataset section in configs/config_data.yaml
+tensorboard:
+  clean_mode: false          # single clean writer per run (no val_inner_ep* spam or raw-image bloat)
+  compare_dir: ./runs/tb_compare  # unified directory for side-by-side TensorBoard run comparison
 
 # --------- Device ---------
 device: cuda
@@ -35,11 +38,9 @@ load_model:
   epoch: 1              # decoder and latents of checkpoint_epoch_<epoch>.pth; the optimiser and the
                         # learning-rate schedule start afresh and epochs are counted from 0 again
 
-# --------- Data augmentation ---------
+# --------- Data augmentation (Default Paper Setup: disabled) ---------
 data_augmentation:
-  activate: false           # the paper model trains without augmentation
-  # 'stochastic' (the only implemented mode): shared translation of all modalities and Gaussian noise
-  # on reconstruction images, seeded per eye and epoch, applied to training visits only.
+  activate: false
   mode: 'stochastic'
   augment_translation:
     p: 0.3
@@ -55,20 +56,13 @@ optimizer:
   lr_inr: 1.0e-4          # NOTE the '.0': PyYAML parses bare '1e-4' as a STRING, which then crashes
                           # Adam's weight-decay step. Keep the decimal point.
   inr_weight_decay: 0.1
-  lr_latent: 5.0e-3       # latents need a much higher lr than the decoder weights
+  lr_latent: 5.0e-3
   val_latent_init: 'random'  # 'random' = N(0, 0.01) | 'nearest_train' = copy the nearest training latent
                              # (by temporal condition) | 'population_mean' = mean of all training latents
   latent_weight_decay: 0.1
-  # Anchored L2 on the latent during val/test adaptation. Fitting a latent on reconstruction alone is
-  # under-determined, so this keeps it near its init prior. The anchor follows val_latent_init: 0 for
-  # 'random', the population mean for 'population_mean', the nearest-train latent for 'nearest_train'.
-  # 0.0 disables. Logged as 'latent_reg' so it can be calibrated against the reconstruction loss.
-  val_latent_reg: 0.01
+  val_latent_reg: 0.0
   loss_metric: 'mse'        # 'mse' or 'l1'
   seg_weight_zero_prob: 0.0 # probability of zeroing seg_weight for a step
-  # Raising seg_weight makes the decoder a stronger segmentation prior for reconstruction-only
-  # adaptation to read off. Over-raising it degrades reconstruction, which moves the adapted latent
-  # away from the seg-friendly region and can make test-time segmentation worse.
   seg_weight: 1.0
   sr_weight: 10.0           # weight on the aggregate active reconstruction loss
   # Final seg loss = CrossEntropy + seg_dice_weight * SoftDice. Dice is robust to the class imbalance
@@ -89,12 +83,15 @@ optimizer:
   tto_reconstruction_modalities: ['faf_path']
   # One batch = one eye's full visit sequence, so a pooled soft-Dice sees all of that eye's visits.
   batch_by_eye: false
-  # The val/test latents can overfit image intensities, so segmentation DICE on the optimisation
-  # visits peaks and then degrades. DICE is monitored every inner epoch and the best one is kept.
+  # Original Paper TTO (opt_dice early stopping over 100% of context pixels, ep_val=25, pat=10).
   val_early_stopping:
     activate: true
+    per_eye: false
+    visit_level_val: false
+    nested_refit: false
+    holdout_pixel_frac: 0.10
     patience: 10
-    min_delta: 0.0          # minimum DICE gain over the running best to count as an improvement
+    min_delta: 0.0
   scheduler:
     type: 'cosine'
     eta_min: 2.5e-5
@@ -190,9 +187,9 @@ model_gen:
 # --------- Validation ---------
 validation:
   activate: true
+  selection_metric: 'loss'  # choose best checkpoint via held-out combined val loss (checkpoint_best_loss.pth)
+  save_periodic_checkpoints: false  # keep checkpoint_best.pth, checkpoint_best_loss.pth, checkpoint_last.pth
   train_eval_every: 1       # evaluate the train split every N validations
-  log_images_every: 5       # log TensorBoard images every Nth validation (and on the final epoch);
-                            # PNG figures on disk are written at every validation
   holdout_strategy: 'last'  # 'last' = hold out the last visit
                             # 'specific' = hold out the visit at holdout_visit
                             # 'leave_one_out' = iterate over every visit position, holding out one at
@@ -212,11 +209,11 @@ n_subjects:                 # caps on the number of eyes per split; larger than 
   test: 9999
 epochs:
   train: 50                 # decoder + latent training epochs
-  val: 25                   # inner adaptation epochs per eye at validation/test time
-validate_every: 5
+  val: 25                   # Original Paper TTO inner adaptation budget (opt_dice ES, pat=10)
+validate_every: 2
 batch_size: 1               # eyes per batch
 n_samples: 10000            # coordinates sampled per batch
-num_workers: 16
+num_workers: 8
 
 # --------- Lesion-size analysis ---------
 lesion_analysis:

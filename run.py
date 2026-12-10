@@ -8,6 +8,8 @@ from build_model import ModelBuilder
 from data_loading.dataset import validate_splits
 from utils import reconstruction_modalities, validate_modality_config
 from download_lakefs_data import download_dataset
+from omega_tb_audit import register_tb_compare_link
+from omega_tb_audit import DualTBWandbWriter, init_wandb_if_enabled
 os.environ["WANDB__SERVICE_WAIT"] = "500"
 
 # Repo root (this file's directory), so default config paths resolve regardless of the CWD.
@@ -33,15 +35,22 @@ def _yaml_safe(obj):
 
 
 def initial_setup(cmd_args=None):
+    """
+    1. Loads --config_model (default configs/config_model.yaml) and selects the dataset section in it.
+    CLI --config_data overrides args_model['config_data'], fallback 'faf_ga';
+    2. Resolves args['dataset']['subject_ids'] from YAML path into {train, val, test} dict and applies CLI overrides
+    via ovveride_args.
+    3. Runs pre-flight guards validate_modality_config(args) and validate_splits(args)
+    aborting immediately on any split overlap or mismatch against expected_split*.yaml.
+    4. Runs 16-worker LakeFS pre-fetch download_dataset(config_data, ..., num_workers=16) inside try/except.
+    5. Creates timestamped run directory <output_dir>/<config_data><YYYYMMDD_HHMMSS><SLURM_JOB_ID[-3:].
+    """
     config_model_path = (cmd_args or {}).get('config_model') or \
         os.path.join(_REPO_ROOT, 'configs', 'config_model.yaml')
     print(f"Loading model config from: {config_model_path}")
     with open(config_model_path, 'r') as stream:
         args_model = yaml.safe_load(stream)
     with open(_DEFAULT_CONFIG_DATA, 'r') as stream:
-        # Precedence: explicit --config_data on the CLI wins; otherwise use the `config_data`
-        # field INSIDE the chosen --config_model file (so per-config data sections like
-        # faf_ga_twovar_wktemporal_512 / _256 / _620 are actually honored). Falls back to 'faf_ga'.
         config_data = (cmd_args or {}).get('config_data') or args_model.get('config_data', 'faf_ga')
         args_data = {'dataset': yaml.safe_load(stream)[config_data]}
     args = {**args_data, **args_model}
@@ -85,27 +94,43 @@ def initial_setup(cmd_args=None):
     if sum(args['inr_decoder']['out_dim'][:-1]) != expected_sr_mods:
         print(f"WARNING: The number of output dimensions ({args['inr_decoder']['out_dim'][0]}) " 
               f"might not match the number of intensity modalities ({expected_sr_mods}).")
-    if args['logging']: # init weights and biases if logging is True
-        wd.init(config=args, project=args['project_name'], 
-                                entity=args['wandb_entity'], name=run_name)
+    # if args['logging']: # init weights and biases if logging is True
+    #    wd.init(config=args, project=args['project_name'],
+    #                            entity=args['wandb_entity'], name=run_name)
     
-    # Initialise TensorBoard writer
+    # Initialise TensorBoard writer (and register clean symlink in runs/tb_compare)
+    # tb_log_dir = os.path.join(args['output_dir'], 'tb_logs')
+    # args['tb_writer'] = SummaryWriter(log_dir=tb_log_dir)
+    # tb_label = (cmd_args or {}).get('run_name') or run_name
+    # register_tb_compare_link(tb_log_dir, tb_label, args=args,
+    #                         compare_dir=(cmd_args or {}).get('tb_compare_dir'))
+    # print(f"TensorBoard log directory: {tb_log_dir}")
     tb_log_dir = os.path.join(args['output_dir'], 'tb_logs')
-    args['tb_writer'] = SummaryWriter(log_dir=tb_log_dir)
-    print(f"TensorBoard log directory: {tb_log_dir}")
-    
+    tb_label = (cmd_args or {}).get('run_name') or run_name
+    wb_on = init_wandb_if_enabled(args, run_label=tb_label, config_dict=_yaml_safe(args))
+    args['tb_writer'] = DualTBWandbWriter(SummaryWriter(log_dir=tb_log_dir), wandb_enabled=wb_on)
+    register_tb_compare_link(tb_log_dir, tb_label, args=args,
+                             compare_dir=(cmd_args or {}).get('tb_compare_dir'))
+
     return args
 
 
 def override_args(config_args, cmd_args):
+    """
+    Applies non-None CLI flags into nested config dicts by splitting double-underscore keys
+    (inr_decored__hidden_size --> config_args['inr_decoder']['hidden_size']).
+    """
     for key, value in cmd_args.items():
-        key1, key2 = key.split("__") if "__" in key else (key, None)
-        if key2 is None:
-            if value is not None:
-                config_args[key] = value
+        if value is None:
+            continue
+        parts = key.split("__")
+        if len(parts) == 1:
+            config_args[key] = value
         else:
-            if value is not None:
-                config_args[key1][key2] = value
+            node = config_args
+            for p in parts[:-1]:
+                node = node.setdefault(p, {})
+            node[parts[-1]] = value
     return config_args
 
 
@@ -115,6 +140,11 @@ def parse_cmd_args():
                         help="Override the dataset section in config_data.yaml. If omitted, the "
                              "config_data field inside the --config_model file is used.")
     parser.add_argument("--config_model", type=str, help="Path to a config_model YAML (default: configs/config_model.yaml)")
+    parser.add_argument("--output_dir", type=str, default=None, help="Override base output directory")
+    parser.add_argument("--run_name", type=str, default=None,
+                        help="Clean run label registered in runs/tb_compare/<run_name> for TensorBoard comparison")
+    parser.add_argument("--tb_compare_dir", type=str, default=None,
+                        help="Override directory for unified TensorBoard run symlinks (default: ./runs/tb_compare)")
     parser.add_argument("--seed", type=int, help="Seed")
     parser.add_argument("--inr_decoder__out_dim", type=int, nargs='+', help="Number of output dimensions [#modalities, #classes of segmentation]")
     parser.add_argument("--inr_decoder__tf_dim", type=int, help="Degrees of freedom for the transformation")
@@ -130,6 +160,8 @@ def parse_cmd_args():
                         help="Use the same subjects for training and validation")
     parser.add_argument("--overfit_subject_id", type=str, help="Specific subject ID to overfit on")
     parser.add_argument("--overfit_eye_laterality", type=str, help="Specific eye laterality (OD or OS) to overfit on")
+    parser.add_argument("--wandb", "--logging", dest="logging", action="store_true", default=None,
+                        help="Enable Weights & Biases logging alongside TensorBoard")
     args = parser.parse_args()
     cmd_args = {k: v for k, v in vars(args).items() if v is not None}
     return cmd_args

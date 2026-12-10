@@ -33,6 +33,8 @@ def extract_faf_ga_path(row_dict, mod_key):
             mod_folder = 'Spectralis_slo'
         elif 'mask' in filename or 'ga_mask_path' in mod_key:
             mod_folder = 'Spectralis_faf'
+        elif 'enface' in filename.lower() or 'enface' in mod_key.lower():
+            mod_folder = 'Spectralis_oct'
         elif 'OCT' in filename or 'oct' in mod_key.lower():
             mod_folder = 'Spectralis_oct'
         else:
@@ -93,7 +95,7 @@ def download_dataset(dataset_key, config_path='./configs/config_data.yaml',
     # Collect all needed objects to download
     objects_to_download = set()
     
-    is_faf_ga = (ds_config.get('dataset_name') == 'faf_ga')
+    is_faf_ga = (ds_config.get('dataset_name') == 'omega')
 
     for _, row in tqdm(df.iterrows(), total=len(df), desc="Parsing paths"):
         row_dict = row.to_dict()

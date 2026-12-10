@@ -270,7 +270,7 @@ def main():
 
     if args.metrics == default_metrics:
         discovered = sorted({key for row in rows for key in row['metrics']
-                             if re.match(r'^[A-Z0-9_]+_(?:PSNR|SSIM|LPIPS)$', key)})
+                             if re.match(r'^[A-Z0-9_]+_(?:PSNR|SSIM|LPIPS|DICE|IoU|Precision|Recall|HD)$', key)})
         args.metrics += [key for key in discovered if key not in args.metrics]
 
     # --best_checkpoint: collapse each split to its single best validation epoch (reconstructs

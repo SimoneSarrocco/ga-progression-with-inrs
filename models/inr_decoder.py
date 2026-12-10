@@ -3,12 +3,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
 from models.siren import Siren
-from models.attention import LatentSpatialAttention
 from models.encodings import get_encoding, TimeEncoding, ConditionEncoding, IdentityEncoding, get_condition_encoding
 from utils import embed2affine
 from scipy.ndimage import label
 import scipy.ndimage as ndi
-import math
 
 
 class INR_Decoder(nn.Module):
@@ -19,38 +17,11 @@ class INR_Decoder(nn.Module):
         self.device = device
         self.sr_dims = sum(args_inr['out_dim'][:-1])
         self.n_seg_channels = args_inr['out_dim'][-1]
+        self.multilabel_seg = bool(args.get('dataset', {}).get('multilabel_seg', False))
         self.out_dim = sum(args_inr['out_dim'])
         self.mod_dim = args_inr['hidden_size'] * len(args_inr['modulated_layers']) * 2
         self.modulator = Modulator(args_inr['latent_dim'], kernel_size=args_inr['cnn_kernel_size'])
         self.arch = args_inr.get('architecture', 'siren')
-
-        # Optional INRAM-inspired Spatial Recombination Attention on the regular latent grid
-        # Automatically bypassed for 1D global latent vectors (e.g. latent_dim=[C, 1, 1]).
-        la_cfg = args_inr.get('latent_attention', {}) or {}
-        if isinstance(la_cfg, bool):
-            la_cfg = {'activate': la_cfg}
-        spatial_tokens = int(math.prod(args_inr['latent_dim'][1:])) if len(args_inr['latent_dim']) > 1 else 1
-        if la_cfg.get('activate', False) and spatial_tokens > 1:
-            self.latent_attention = LatentSpatialAttention(
-                channels=args_inr['latent_dim'][0],
-                num_layers=la_cfg.get('num_layers', 1),
-                num_heads=la_cfg.get('num_heads', 8),
-                ffn_mult=la_cfg.get('ffn_mult', 2.0),
-                dropout=la_cfg.get('dropout', 0.0),
-                use_ffn=la_cfg.get('use_ffn', False),
-                use_pos_embed=la_cfg.get('use_pos_embed', True),
-                residual_scale=la_cfg.get('residual_scale', 0.5),
-            )
-        else:
-            self.latent_attention = nn.Identity()
-
-        # Optional INRAM-inspired pointwise Channel Recalibration Attention in SIREN layers
-        cr_cfg = args_inr.get('channel_recalibration', {}) or {}
-        if isinstance(cr_cfg, bool):
-            cr_cfg = {'activate': cr_cfg}
-        channel_recal_activate = bool(cr_cfg.get('activate', False))
-        channel_recal_reduction = int(cr_cfg.get('reduction', 8))
-        channel_recal_max_delta = float(cr_cfg.get('max_delta', 0.2))
 
         # Initialise Coordinate Encoding
         self.encoding = get_encoding(args_inr, args.get('encoding'))
@@ -127,15 +98,12 @@ class INR_Decoder(nn.Module):
                             seg_branch_layer=args_inr.get('seg_branch', {}).get('branch_layer', -1),
                             seg_branch_modulate=args_inr.get('seg_branch', {}).get('modulate', True),
                             shared_output_layer=args_inr.get('shared_output_layer', False),
-                            channel_recal_activate=channel_recal_activate,
-                            channel_recal_reduction=channel_recal_reduction,
-                            channel_recal_max_delta=channel_recal_max_delta,
                             cond_modulated_layers=args_inr.get('cond_modulated_layers', None),
                             spatial_lat_size=args_inr['latent_dim'][0])
 
     def encode_latent_grids(self, latent_grids):
-        """Apply CNN modulator and optional spatial self-attention to active latent grids."""
-        return self.latent_attention(self.modulator(latent_grids))
+        """Apply CNN modulator to active latent grids."""
+        return self.modulator(latent_grids)
 
     def forward(self, coords, latent_vecs, condition_vecs, idcs_df=None, time_vals=None,
                 precomputed_modulations=None):
@@ -161,7 +129,7 @@ class INR_Decoder(nn.Module):
         condition_vecs_enc = self.cond_encoding(condition_vecs)
 
         # Sample each coordinate's latent from its subject's grid (memory-efficient).
-        # Gather ONLY active subjects in this batch before running modulator + spatial attention,
+        # Gather ONLY active subjects in this batch before running modulator,
         # avoiding O(N_subjects_total) compute/VRAM when the full latent bank is passed in.
         if precomputed_modulations is not None:
             latents_interp = self._interpolate_latents(coords, precomputed_modulations, idcs_df)
@@ -271,7 +239,7 @@ class INR_Decoder(nn.Module):
         #    tfs_expanded = tfs.expand(coords.shape[0], -1)
         #    coords = self.transform(coords, tfs_expanded)
 
-        # Precompute modulated + spatially attended latent grid ONCE across all coordinate chunks
+        # Precompute modulated latent grid ONCE across all coordinate chunks
         precomputed_mods = self.encode_latent_grids(latent_vec)
 
         for i in range(0, coords.shape[0], step_size):
@@ -299,22 +267,28 @@ class INR_Decoder(nn.Module):
         # Handle segmentation
         if self.n_seg_channels > 0:
             seg_logits = output[..., self.sr_dims:]
-            seg_soft_flat = torch.nn.functional.softmax(seg_logits, dim=-1)
-            # Hard mask. For BINARY seg (BG, GA) a config threshold on P(GA) is supported: argmax
-            # is equivalent to P(GA) > 0.5, so a higher threshold (e.g. 0.7) keeps only confident GA
-            # pixels and suppresses low-confidence false positives far from the real lesion.
             seg_thr = float(self.args['inr_decoder'].get('seg_threshold', 0.5))
-            if self.n_seg_channels == 2 and seg_thr != 0.5:
-                seg_hard = (seg_soft_flat[..., -1] > seg_thr).long().reshape(img_shape + [-1])
+            if self.multilabel_seg:
+                seg_soft_flat = torch.sigmoid(seg_logits)
+                seg_hard = (seg_soft_flat > seg_thr).float().reshape(img_shape + [self.n_seg_channels])
+                seg_soft = seg_soft_flat.reshape(img_shape + [self.n_seg_channels])
+                modalities_rec = torch.cat([imgs, seg_hard, seg_soft], dim=-1)
             else:
-                seg_hard = torch.argmax(seg_logits, dim=-1).reshape(img_shape + [-1])
-            seg_soft = seg_soft_flat.reshape(img_shape + [-1])
-            # Connected-component cleanup (binary GA, 2D): drop tiny/spurious islands far from the main
-            # lesion and/or keep only the largest component. GA is anatomically contiguous, so this
-            # suppresses unrealistic far-from-lesion false positives. Applied at inference -> propagates
-            # to all metrics (DICE/Precision/Recall/IoU) and figures consistently.
-            seg_hard = self._postprocess_seg(seg_hard, img_shape)
-            modalities_rec = torch.cat([imgs, seg_hard, seg_soft], dim=-1)
+                seg_soft_flat = torch.nn.functional.softmax(seg_logits, dim=-1)
+                # Hard mask. For BINARY seg (BG, GA) a config threshold on P(GA) is supported: argmax
+                # is equivalent to P(GA) > 0.5, so a higher threshold (e.g. 0.7) keeps only confident GA
+                # pixels and suppresses low-confidence false positives far from the real lesion.
+                if self.n_seg_channels == 2 and seg_thr != 0.5:
+                    seg_hard = (seg_soft_flat[..., -1] > seg_thr).long().reshape(img_shape + [-1])
+                else:
+                    seg_hard = torch.argmax(seg_logits, dim=-1).reshape(img_shape + [-1])
+                seg_soft = seg_soft_flat.reshape(img_shape + [-1])
+                # Connected-component cleanup (binary GA, 2D): drop tiny/spurious islands far from the main
+                # lesion and/or keep only the largest component. GA is anatomically contiguous, so this
+                # suppresses unrealistic far-from-lesion false positives. Applied at inference -> propagates
+                # to all metrics (DICE/Precision/Recall/IoU) and figures consistently.
+                seg_hard = self._postprocess_seg(seg_hard, img_shape)
+                modalities_rec = torch.cat([imgs, seg_hard, seg_soft], dim=-1)
         else:
             modalities_rec = imgs
             

@@ -20,7 +20,7 @@ def _seg_path_is_reconstructed(args):
     any of mask01/02/03 will do, so an empty `ga_mask_path` (which points at mask01) must not drop
     the row. With 'single' only mask01 is read, so the column stays a faithful proxy."""
     ds = args['dataset']
-    if ds.get('dataset_name') != 'faf_ga':
+    if ds.get('dataset_name') != 'omega':
         return False
     if not ds.get('modalities'):
         return False
@@ -41,6 +41,9 @@ def resolve_split_eyes(args, split, df=None):
     if df is None:
         df = pd.read_csv(ds['tsv_file'])
     modcols = [m for m in ds.get('modalities', []) if m in df.columns]
+    oct_col = oct_fov_column_name(args)
+    if oct_col and oct_col in df.columns and oct_col not in modcols:
+        modcols.append(oct_col)
     # Mirror Data.resolve_path: for faf_ga with a grader mode other than 'single', the segmentation
     # modality is reconstructed from Patient_ID/Eye/Visit_ID and its CSV column is never read.
     # Requiring that column here would drop eyes the loader trains on -- e.g. an eye graded by 02/03
@@ -186,8 +189,13 @@ class Data(Dataset):
         else:
             df = tsv_file
 
-        df = self._add_weeks_from_baseline_col(df)
-        self.df = df if df_loaded is not None else self.filter_dataframe(df)
+        if df_loaded is not None and 'aug_id' in df.columns and 'weeks_from_baseline' in df.columns:
+            # Reloading an already-expanded virtual_eyes dataframe from a checkpoint: preserve
+            # rebaselined / time-warped weeks_from_baseline instead of overwriting from visit_date.
+            self.df = df.copy()
+        else:
+            df = self._add_weeks_from_baseline_col(df)
+            self.df = df if df_loaded is not None else self.filter_dataframe(df)
 
         # Validation/test do leave-one-visit-out, which needs >=2 valid (file-present) visits per eye.
         # At this point self.df holds only visits with all modality files present (remove_missing_
@@ -196,7 +204,7 @@ class Data(Dataset):
         if self.split in ('val', 'test'):
             self._exclude_eyes_with_insufficient_visits()
 
-        if self.args['dataset'].get('dataset_name') == 'faf_ga':
+        if self.args['dataset'].get('dataset_name') == 'omega':
             self._apply_mask_grader_mode()
 
         self._init_data_augmentation()
@@ -599,7 +607,8 @@ class Data(Dataset):
                 coords, values = coords[selected], values[selected]
             coords = torch.tensor(coords, dtype=torch.float32)
             values = torch.tensor(values, dtype=torch.float32)
-            conditions = self.load_conditions(row_dict)[None, :].expand(coords.shape[0], -1)
+            allow_ext = bool(row_dict.get('is_time_warped', False))
+            conditions = self.load_conditions(row_dict, allow_extrapolation=allow_ext)[None, :].expand(coords.shape[0], -1)
             
             # sub_id_int: patient-eye index (shared across visits), for latent and transformation lookup
             if self.args['dataset'].get('independent_visits', False):
@@ -612,7 +621,7 @@ class Data(Dataset):
             idx_df = torch.tensor(sub_idx, dtype=torch.int32).unsqueeze(0).expand(coords.shape[0], -1)
             
             # Load time coordinate
-            time_val = self.load_time(row_dict)  # normalised temporal condition (e.g. AgeatVisit) in [-1,1], the time-input coordinate
+            time_val = self.load_time(row_dict, allow_extrapolation=allow_ext)  # normalised temporal condition (e.g. AgeatVisit) in [-1,1], the time-input coordinate
             time_vals = time_val.expand(coords.shape[0], -1)
             
             return coords, values, conditions, idx_df, time_vals
@@ -646,7 +655,7 @@ class Data(Dataset):
         """
         Resolves a modality key to a local absolute path, handling LakeFS reconstruction.
         """
-        is_faf_ga = self.args['dataset'].get('dataset_name') == 'faf_ga'
+        is_faf_ga = self.args['dataset'].get('dataset_name') == 'omega'
         has_seg = self.args['inr_decoder']['out_dim'][-1] > 0
         is_seg = has_seg and (mod_key == segmentation_modality(self.args))
 
@@ -674,24 +683,28 @@ class Data(Dataset):
             else:
                 return self._resolve_grader_mask_path(row_dict, 'mask01', download=download)
 
-        if mod_key not in row_dict:
-            raise ValueError(f"Modality {mod_key} not found in row_dict")
-        path = str(row_dict.get(mod_key, ""))
-        if pd.isna(row_dict.get(mod_key)) or path.strip() == "" or path.strip().lower() == "nan":
+        if mod_key not in row_dict or pd.isna(row_dict.get(mod_key)) or str(row_dict.get(mod_key, "")).strip().lower() in ("", "nan"):
+            if mod_key == 'enface_oct_path':
+                auto_p = self._auto_discover_enface_oct_bmp(row_dict)
+                if auto_p:
+                    return auto_p
             return None
-        
-        path = str(path).strip()
+        path = str(row_dict.get(mod_key, "")).strip()
             
         # If the path is absolute and already exists, return immediately
         if os.path.isabs(path) and os.path.exists(path):
             return path
+        if mod_key == 'enface_oct_path':
+            auto_p = self._auto_discover_enface_oct_bmp(row_dict)
+            if auto_p:
+                return auto_p
         
         # If the path is absolute and within the LakeFS cache but doesn't exist yet,
         # let it fall through to the LakeFS download logic below
         # (no early return, the LakeFSLoader will handle the download)
 
         # FAF-GA Path Reconstruction Logic
-        if self.lakefs_loader and self.args['dataset']['dataset_name'] == 'faf_ga':
+        if self.lakefs_loader and self.args['dataset']['dataset_name'] == 'omega':
             try:
                 pat = str(row_dict['Patient_ID']).strip()
                 eye = str(row_dict['Eye']).strip()
@@ -709,6 +722,8 @@ class Data(Dataset):
                     mod_folder = 'Spectralis_slo'
                 elif 'mask' in filename or 'ga_mask_path' in mod_key:
                     mod_folder = 'Spectralis_faf'
+                elif 'enface' in filename.lower() or 'enface' in mod_key.lower():
+                    mod_folder = 'Spectralis_oct'
                 elif 'OCT' in filename or 'oct' in mod_key.lower():
                     mod_folder = 'Spectralis_oct'
                 else:
@@ -730,6 +745,43 @@ class Data(Dataset):
 
         return path
 
+    def _auto_discover_enface_oct_bmp(self, row_dict):
+        """Locate a registered 2D EnfaceOCT .bmp/.png in the visit's sibling modality directories
+        (e.g. Spectralis_oct/ or Spectralis_enface_oct/) when `enface_oct_path` is not yet written
+        explicitly into clinical_metadata.csv."""
+        import glob as _glob
+        visit_dirs = []
+        for sibling_key in ('oct_path', 'faf_path', 'slo_path'):
+            sp = row_dict.get(sibling_key)
+            if isinstance(sp, str) and sp.strip() and sp.strip().lower() != 'nan':
+                mod_dir = os.path.dirname(sp.strip())
+                vis_dir = os.path.dirname(mod_dir)
+                if os.path.isdir(vis_dir) and vis_dir not in visit_dirs:
+                    visit_dirs.append(vis_dir)
+                if os.path.islink(sp.strip()):
+                    real_vis = os.path.dirname(os.path.dirname(os.path.realpath(sp.strip())))
+                    if os.path.isdir(real_vis) and real_vis not in visit_dirs:
+                        visit_dirs.append(real_vis)
+
+        for vdir in visit_dirs:
+            for sub in ('Spectralis_enface_oct', 'Spectralis_oct', 'enface_oct', 'Spectralis_slo', 'Spectralis_faf'):
+                sdir = os.path.join(vdir, sub)
+                if not os.path.isdir(sdir):
+                    continue
+                found = []
+                for ext in ('*.bmp', '*.BMP', '*.png', '*.PNG'):
+                    for cand in sorted(_glob.glob(os.path.join(sdir, ext))):
+                        bn = os.path.basename(cand).lower()
+                        if any(skip in bn for skip in ('_faf.', '_slo.', 'enslo', 'mask0', 'majority')):
+                            continue
+                        if sub in ('Spectralis_enface_oct', 'enface_oct', 'Spectralis_oct') or 'enface' in bn or 'oct' in bn:
+                            found.append(cand)
+                if found:
+                    # Strictly prefer RPE10050 over RPE5025 when both slabs are stored side by side
+                    rpe10050 = [c for c in found if 'rpe10050' in os.path.basename(c).lower()]
+                    return rpe10050[0] if rpe10050 else found[0]
+        return None
+
     def _is_left_eye(self, row_dict):
         """True if this row's eye is a LEFT (OS) eye, from the Eye_ID suffix (…_OS) or a
         Laterality/Eye column. Used by dataset.canonicalize_laterality to mirror OS eyes to OD."""
@@ -740,7 +792,7 @@ class Data(Dataset):
     def load_modalities(self, row_dict):
         modalities = {}
         has_seg_mod = self.args['inr_decoder']['out_dim'][-1] > 0
-        is_faf_ga = self.args['dataset'].get('dataset_name') == 'faf_ga'
+        is_faf_ga = self.args['dataset'].get('dataset_name') == 'omega'
         soft_mode = self.args['dataset'].get('mask_grader_mode') == 'soft'
         for i, mod_key in enumerate(self.modality_keys):
             # Soft consensus target (option B): for the segmentation modality during TRAINING, build a
@@ -750,19 +802,38 @@ class Data(Dataset):
                     and self.split == 'train'):
                 soft = self._load_soft_consensus_mask(row_dict)
                 if soft is not None:
-                    modalities[mod_key] = Simple2DImage(soft.astype(np.float32))
+                    soft_img = Image.fromarray(soft.astype(np.float32), mode='F')
+                    crop_pre = self.args['dataset'].get('crop_before_resize')
+                    if crop_pre is not None:
+                        cw, ch = int(crop_pre[0]), int(crop_pre[1])
+                        W, H = soft_img.size
+                        left, top = (W - cw) // 2, (H - ch) // 2
+                        soft_img = soft_img.crop((left, top, left + cw, top + ch))
+                        soft_img = soft_img.resize(tuple(self.args['dataset']['world_bbox'][:2]), Image.Resampling.BILINEAR)
+                    elif self.args['dataset'].get('sampling_bbox') is None:
+                        soft_img = soft_img.resize(tuple(self.args['dataset']['world_bbox'][:2]), Image.Resampling.BILINEAR)
+                    if self.args['dataset'].get('canonicalize_laterality', False) and self._is_left_eye(row_dict):
+                        soft_img = soft_img.transpose(Image.FLIP_LEFT_RIGHT)
+                    modalities[mod_key] = Simple2DImage(np.array(soft_img).astype(np.float32))
                     continue
                 # else: fall through to the normal (majority) path below
             path = self.resolve_path(row_dict, mod_key)
             if path is None:
                 raise ValueError(f"Modality {mod_key} is empty or could not be resolved")
 
+            is_seg_mod = mod_key == segmentation_modality(self.args)
+            if is_seg_mod and is_multilabel_seg(self.args):
+                oct_col = oct_fov_column_name(self.args)
+                oct_p = self.resolve_path(row_dict, oct_col) if oct_col else None
+                img_np = load_multilabel_seg_modality(path, args=self.args, oct_fov_path=oct_p)
+                modalities[mod_key] = Simple2DImage(img_np)
+                continue
+
             img = load_grayscale_image(path)
 
             # Resize to world_bbox ONLY if no sampling_bbox is specified. When sampling_bbox is set,
             # keep original resolution so load_coords_and_values can centre-crop exact pixels without
             # interpolation artifacts. Masks use nearest-neighbour resampling; images use bilinear.
-            is_seg_mod = mod_key == segmentation_modality(self.args)
             resample = Image.Resampling.NEAREST if is_seg_mod else Image.Resampling.BILINEAR
             crop_pre = self.args['dataset'].get('crop_before_resize')
             if crop_pre is not None:
@@ -791,14 +862,17 @@ class Data(Dataset):
             scale_y = float(row_dict.get('ScaleYSlo', 1.0))
 
             modalities[mod_key] = Simple2DImage(img_np)
-        # check that all modalities have the same shape
-        shapes = [modalities[mod_key].shape for mod_key in modalities]
+        # check that all modalities have the same spatial shape
+        shapes = [
+            modalities[mod_key].shape[:2] if len(self.world_bbox) == 2 else modalities[mod_key].shape
+            for mod_key in modalities
+        ]
         if len(set(shapes)) != 1:
             raise ValueError(f"Modalities have different shapes: {shapes}")
 
-        # Ensure mask values are binary indices [0, 1] for FAF-GA masks (only if seg exists)
+        # Ensure mask values are binary indices [0, 1] for FAF-GA masks (only if single-label seg exists)
         has_seg = self.args['inr_decoder']['out_dim'][-1] > 0  # check if we have segmentation
-        if has_seg:
+        if has_seg and not is_multilabel_seg(self.args):
             mask_key = segmentation_modality(self.args)  # segmentation
             mask_data = modalities[mask_key].get_fdata()
             if mask_data.max() > len(self.args['dataset'].get('label_names', ['BG'])) - 1:
@@ -809,10 +883,13 @@ class Data(Dataset):
 
     def load_coords_and_values(self, modalities, row_dict, normalize=True):
         modalities_data = self.augment_modalities(modalities, row_dict)
-        # Use last modality for shape reference (works for both seg and no-seg cases)
+        # Use last modality for shape reference (for 2D multi-label seg (H,W,K), collapse K to spatial 2D)
         ref_key = segmentation_modality(self.args) if self.args['inr_decoder']['out_dim'][-1] > 0 else self.modality_keys[0]
-        # ref_key = self.modality_keys[0]
-        last_mod = modalities_data[ref_key]
+        raw_last_mod = modalities_data[ref_key]
+        if len(self.world_bbox) == 2 and raw_last_mod.ndim == 3 and raw_last_mod.shape[2] > 1:
+            last_mod = (raw_last_mod > 0).any(axis=-1).astype(np.float32)
+        else:
+            last_mod = raw_last_mod
         # affine = modalities[ref_key].affine
 
         if self.args['dataset'].get('sampling_strategy', 'mask') == 'all':
@@ -1022,28 +1099,81 @@ class Data(Dataset):
             shift = np.array([ty, tx], dtype=np.float64)
             offset = center - M @ (center + shift)
             order = 0 if is_seg else 1
+            has_zero_border = (not is_seg) and bool((arr == 0).any() and (arr > 0).any())
+            valid_src = (arr > 0).astype(np.float32) if has_zero_border else None
             arr = ndi.affine_transform(
                 arr, matrix=M, offset=offset, order=order, mode='constant', cval=0.0
             ).astype(np.float32)
+            if valid_src is not None:
+                valid_tf = ndi.affine_transform(
+                    valid_src, matrix=M, offset=offset, order=0, mode='constant', cval=0.0
+                ) > 0.5
+                arr[~valid_tf] = 0.0
 
         if squeeze_last:
             arr = arr[..., np.newaxis]
         return arr
+
+    def _apply_photometric_jitter(self, out_dict, row_dict):
+        """Opt-in epoch-stochastic photometric jitter on training intensity channels ONLY
+        (inside valid FOV `arr > 1e-6`, never moving spatial coordinates or touching GA masks)."""
+        if self.split != 'train':
+            return out_dict
+        aug_cfg = self.args.get('data_augmentation') or {}
+        pj = aug_cfg.get('photometric_jitter') or {}
+        if not (aug_cfg.get('activate', False) and pj.get('activate', False)):
+            return out_dict
+
+        has_seg = self.args['inr_decoder']['out_dim'][-1] > 0
+        seg_key = segmentation_modality(self.args) if has_seg else None
+        sub_id = int(row_dict.get('sub_id_int', 0))
+        vis_num = int(row_dict.get('Visit_Number', 0) or 0)
+        epoch = int(getattr(self, 'epoch', 0))
+        rng = np.random.default_rng([int(self.args.get('seed', 1927)) + 9091, sub_id, vis_num, epoch])
+
+        p_apply = float(pj.get('p', 0.5))
+        if rng.random() >= p_apply:
+            return out_dict
+
+        g_lo, g_hi = pj.get('gamma_range', [0.93, 1.07])
+        a_lo, a_hi = pj.get('gain_range', [0.95, 1.05])
+        n_std = float(pj.get('noise_std', 0.015))
+
+        for mod_key, arr in list(out_dict.items()):
+            if has_seg and mod_key == seg_key:
+                continue
+            a = np.asarray(arr, dtype=np.float32).copy()
+            valid = a > 1.0e-6
+            if not valid.any():
+                continue
+            v_min, v_max = float(a[valid].min()), float(a[valid].max())
+            span = max(v_max - v_min, 1.0e-6)
+            normed = np.clip((a[valid] - v_min) / span, 0.0, 1.0)
+            gamma = float(rng.uniform(float(g_lo), float(g_hi)))
+            gain = float(rng.uniform(float(a_lo), float(a_hi)))
+            normed = np.clip(gain * np.power(normed, gamma), 0.0, 1.0)
+            if n_std > 0:
+                normed = np.clip(normed + rng.normal(0.0, n_std, size=normed.shape).astype(np.float32), 0.0, 1.0)
+            a[valid] = normed * span + v_min
+            out_dict[mod_key] = a
+        return out_dict
 
     def augment_modalities(self, modalities, row_dict):
         if getattr(self, 'virtual_eyes_aug', False):
             eye_id = row_dict.get(self.id_column)
             tf = getattr(self, '_virtual_eye_transforms', {}).get(eye_id)
             if tf is None:
-                return {mod_key: modalities[mod_key].get_fdata() for mod_key in modalities}
-            has_seg = self.args['inr_decoder']['out_dim'][-1] > 0
-            seg_key = segmentation_modality(self.args) if has_seg else None
-            return {
-                mod_key: self._apply_virtual_eye_transform(
-                    modalities[mod_key].get_fdata(), tf, is_seg=(has_seg and mod_key == seg_key)
-                )
-                for mod_key in modalities
-            }
+                out = {mod_key: modalities[mod_key].get_fdata() for mod_key in modalities}
+            else:
+                has_seg = self.args['inr_decoder']['out_dim'][-1] > 0
+                seg_key = segmentation_modality(self.args) if has_seg else None
+                out = {
+                    mod_key: self._apply_virtual_eye_transform(
+                        modalities[mod_key].get_fdata(), tf, is_seg=(has_seg and mod_key == seg_key)
+                    )
+                    for mod_key in modalities
+                }
+            return self._apply_photometric_jitter(out, row_dict)
 
         if self.data_augmentation:
             sub_id = row_dict.get('sub_id_int', 0)
@@ -1410,7 +1540,10 @@ class Data(Dataset):
         if verbose:
             print("Initial number of subjects:", len(df))
 
-        modalities = self.args['dataset']['modalities']
+        modalities = list(self.args['dataset']['modalities'])
+        oct_col = oct_fov_column_name(self.args)
+        if oct_col and oct_col in df.columns and oct_col not in modalities:
+            modalities.append(oct_col)
         keep_mask = []
 
         for idx, row in df.iterrows():
@@ -1711,12 +1844,19 @@ class Data(Dataset):
         scale_range = ve_cfg.get('scale_range', [0.95, 1.05])
         s_lo, s_hi = float(scale_range[0]), float(scale_range[1])
         rebaseline = bool(ve_cfg.get('rebaseline_subtrajectories', True))
+        rebaseline_all = bool(ve_cfg.get('rebaseline_all_visits', False))
+        tw_range = ve_cfg.get('time_warp_range', None)
 
         seed = int(self.args.get('seed', 1927))
         rng = np.random.RandomState(seed + 4242)
 
-        base_df = self.df.copy()
-        base_df['aug_id'] = 0
+        already_expanded = ('aug_id' in self.df.columns) and bool((self.df['aug_id'] > 0).any())
+        if already_expanded:
+            base_df = self.df[self.df['aug_id'] == 0].copy()
+        else:
+            base_df = self.df.copy()
+            base_df['aug_id'] = 0
+            base_df['is_time_warped'] = False
         real_eyes = sorted(base_df[self.id_column].unique())
         tkey = self._get_temporal_key()
 
@@ -1730,6 +1870,7 @@ class Data(Dataset):
                         'hflip': True, 'vflip': False,
                         'angle_deg': 0.0, 'tx_frac': 0.0, 'ty_frac': 0.0, 'scale': 1.0,
                     }
+                    t_alpha = 1.0
                 else:
                     tf = {
                         'hflip': bool(rng.rand() < hflip_p),
@@ -1739,23 +1880,40 @@ class Data(Dataset):
                         'ty_frac': float(rng.uniform(-max_shift_frac, max_shift_frac)) if max_shift_frac > 0 else 0.0,
                         'scale': float(rng.uniform(s_lo, s_hi)) if s_hi > s_lo else 1.0,
                     }
+                    t_alpha = (float(rng.uniform(float(tw_range[0]), float(tw_range[1])))
+                               if (tw_range and len(tw_range) == 2) else 1.0)
                 v_eye_id = f"{eye_id}__aug{k}"
-                copy_df = eye_df.copy()
-                copy_df[self.id_column] = v_eye_id
-                copy_df['aug_id'] = k
                 self._virtual_eye_transforms[v_eye_id] = tf
-                extra_dfs.append(copy_df)
+                if not already_expanded:
+                    copy_df = eye_df.copy()
+                    copy_df[self.id_column] = v_eye_id
+                    copy_df['aug_id'] = k
+                    if abs(t_alpha - 1.0) > 1e-6 and 'weeks_from_baseline' in copy_df.columns:
+                        orig_w = copy_df['weeks_from_baseline'].astype(float)
+                        warped_w = orig_w * t_alpha
+                        copy_df['weeks_from_baseline'] = warped_w
+                        if 'AgeatVisit' in copy_df.columns:
+                            age0 = float(copy_df.sort_values('weeks_from_baseline').iloc[0]['AgeatVisit'])
+                            copy_df['AgeatVisit'] = age0 + warped_w / 52.1775
+                        copy_df['is_time_warped'] = True
+                    extra_dfs.append(copy_df)
 
             if rebaseline and 'weeks_from_baseline' in eye_df.columns and len(eye_df) >= 3:
+                max_start = (len(eye_df) - 1) if rebaseline_all else 2
                 sorted_eye = eye_df.sort_values(tkey).copy()
-                sub_df = sorted_eye.iloc[1:].copy()
-                t0 = float(sub_df.iloc[0]['weeks_from_baseline'])
-                sub_df['weeks_from_baseline'] = sub_df['weeks_from_baseline'].astype(float) - t0
-                v_eye_id = f"{eye_id}__aug_rebase"
-                sub_df[self.id_column] = v_eye_id
-                sub_df['aug_id'] = n_copies + 1
-                self._virtual_eye_transforms[v_eye_id] = None
-                extra_dfs.append(sub_df)
+                for s_pos in range(1, max_start):
+                    v_eye_id = f"{eye_id}__aug_rebase" if s_pos == 1 else f"{eye_id}__aug_rebase_v{s_pos + 1}"
+                    self._virtual_eye_transforms[v_eye_id] = None
+                    if not already_expanded:
+                        sub_df = sorted_eye.iloc[s_pos:].copy()
+                        t0 = float(sub_df.iloc[0]['weeks_from_baseline'])
+                        sub_df['weeks_from_baseline'] = sub_df['weeks_from_baseline'].astype(float) - t0
+                        sub_df[self.id_column] = v_eye_id
+                        sub_df['aug_id'] = n_copies + s_pos
+                        extra_dfs.append(sub_df)
+
+        if already_expanded:
+            return
 
         self.df = pd.concat([base_df] + extra_dfs, ignore_index=True)
         n_total_eyes = self.df[self.id_column].nunique()

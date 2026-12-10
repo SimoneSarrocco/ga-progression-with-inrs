@@ -9,13 +9,31 @@
 #
 # To pin a split HERE instead of via the CSV, fill the lists with your `id_column` values.
 
-faf_ga:
+omega:
   subject_ids:
     train: []
     val: []
     test: []
 
 macustar_faf:
+  subject_ids:
+    train: []
+    val: []
+    test: []
+
+macustar_slo_biomarkers:
+  subject_ids:
+    train: []
+    val: []
+    test: []
+
+macustar_faf_biomarkers:
+  subject_ids:
+    train: []
+    val: []
+    test: []
+
+macustar_faf_slo_biomarkers:
   subject_ids:
     train: []
     val: []

@@ -3,7 +3,7 @@
 # `<<: *faf_ga`. Conditions, normalisation, constraints and the split therefore live in ONE place;
 # grid variants override geometry, while faf_slo_ga_* additionally declares its modality keys/roles.
 faf_ga: &faf_ga
-  dataset_name: faf_ga
+  dataset_name: omega
   independent_visits: false  # if true: one latent vector for each visit
   mask_grader_mode: 'majority' #  ('single' | 'majority' | 'augment' train-only | 'soft' per-pixel mean of graders)
   subject_ids: ./configs/subject_ids.yaml
@@ -105,6 +105,61 @@ faf_slo_ga_twovar_wktemporal_512_to256:
   <<: *faf_slo_ga
   metric_resize: [256, 256]
 
+# MULTIMODAL MODEL (n=2b). One ordered target triplet [FAF, EnfaceOCT, GA] per eye-visit.
+faf_enfaceoct_ga_twovar_wktemporal_512: &faf_enfaceoct_ga
+  <<: *faf_ga
+  modalities: ['faf_path', 'enface_oct_path', 'ga_mask_path']
+  modality_roles:
+    faf_path: reconstruction
+    enface_oct_path: reconstruction
+    ga_mask_path: segmentation
+  primary_reconstruction_modality: faf_path
+  crop_before_resize: [620, 620]
+  world_bbox: [512, 512]
+  sampling_bbox: null
+
+faf_enfaceoct_ga_twovar_wktemporal_256:
+  <<: *faf_enfaceoct_ga
+  world_bbox: [256, 256]
+
+faf_enfaceoct_ga_twovar_wktemporal_620:
+  <<: *faf_enfaceoct_ga
+  crop_before_resize: null
+  world_bbox: [620, 620]
+  sampling_bbox: [620, 620]
+
+faf_enfaceoct_ga_twovar_wktemporal_512_to256:
+  <<: *faf_enfaceoct_ga
+  metric_resize: [256, 256]
+
+# MULTIMODAL MODEL (n=3). One ordered target 4-tuple [FAF, SLO, EnfaceOCT, GA] per eye-visit.
+faf_slo_enfaceoct_ga_twovar_wktemporal_512: &faf_slo_enfaceoct_ga
+  <<: *faf_ga
+  modalities: ['faf_path', 'slo_path', 'enface_oct_path', 'ga_mask_path']
+  modality_roles:
+    faf_path: reconstruction
+    slo_path: reconstruction
+    enface_oct_path: reconstruction
+    ga_mask_path: segmentation
+  primary_reconstruction_modality: faf_path
+  crop_before_resize: [620, 620]
+  world_bbox: [512, 512]
+  sampling_bbox: null
+
+faf_slo_enfaceoct_ga_twovar_wktemporal_256:
+  <<: *faf_slo_enfaceoct_ga
+  world_bbox: [256, 256]
+
+faf_slo_enfaceoct_ga_twovar_wktemporal_620:
+  <<: *faf_slo_enfaceoct_ga
+  crop_before_resize: null
+  world_bbox: [620, 620]
+  sampling_bbox: [620, 620]
+
+faf_slo_enfaceoct_ga_twovar_wktemporal_512_to256:
+  <<: *faf_slo_enfaceoct_ga
+  metric_resize: [256, 256]
+
 # EVAL ONLY -- 620 crop -> 256 grid, matching the ImageFlowNet baselines' native resolution
 # (baselines/imageflownet). Use for the extrapolation comparison when you want GAP-INR to both
 # render and score on IFN's grid.
@@ -130,6 +185,31 @@ faf_ga_twovar_wktemporal_512_to256:
   crop_before_resize: [620, 620]
   world_bbox: [512, 512]
   sampling_bbox: null
+  metric_resize: [256, 256]
+
+# CANONICAL OD-ORIENTATION ATLAS SECTIONS: deterministically mirror all left (OS) eyes horizontally
+# across every modality (FAF + GA) on train, val, and test so the entire cohort shares one canonical
+# OD anatomical coordinate frame (optic nerve head always nasal/+x, temporal raphe -x), matching
+# CINeMA's conditional spatiotemporal atlas formulation.
+faf_ga_od_twovar_wktemporal_512: &faf_ga_od
+  <<: *faf_ga
+  canonicalize_laterality: true
+  crop_before_resize: [620, 620]
+  world_bbox: [512, 512]
+  sampling_bbox: null
+
+faf_ga_od_twovar_wktemporal_256:
+  <<: *faf_ga_od
+  world_bbox: [256, 256]
+
+faf_ga_od_twovar_wktemporal_620:
+  <<: *faf_ga_od
+  crop_before_resize: null
+  world_bbox: [620, 620]
+  sampling_bbox: [620, 620]
+
+faf_ga_od_twovar_wktemporal_512_to256:
+  <<: *faf_ga_od
   metric_resize: [256, 256]
 
 # GLOBAL MIN-MAX OMEGA FAF+GA (min/max computed across the entire real training set, applied
@@ -199,3 +279,69 @@ macustar_faf_512:
   crop_before_resize: null
   world_bbox: [512, 512]
   sampling_bbox: null
+
+# MACUSTAR longitudinal SLO + 4 Enface 3D-OCT biomarker segmentations
+# (ch 0: Drusen & drusenoid PED, ch 4: Hyperreflective dots, ch 8: PED, ch 9: RPE loss/attenuation),
+# masked to the valid 3D OCT scan footprint via `enface_oct_path`. Full 768x768 FOV -> 512 grid.
+macustar_slo_biomarkers_512: &macustar_slo_bio
+  dataset_name: macustar_slo_biomarkers
+  independent_visits: false
+  subject_ids: ./configs/subject_ids.yaml
+  expected_split: ./configs/expected_split_macustar_multimodal.yaml
+  id_column: Eye_ID
+  split_column: split
+  tsv_file: ./data/macustar_multimodal_metadata.csv
+  modalities: ['slo_path', 'biomarkers_path']
+  modality_roles:
+    slo_path: reconstruction
+    biomarkers_path: segmentation
+  primary_reconstruction_modality: slo_path
+  multilabel_seg: true
+  biomarker_channels: [0, 4, 8, 9]
+  label_names: ['Drusen', 'HRD', 'PED', 'RPE']
+  oct_fov_column: enface_oct_path
+  conditions:
+    AgeatVisit: true
+    weeks_from_baseline: true
+  temporal_condition: weeks_from_baseline
+  extrapolate_beyond_range: true
+  weeks_constraint_from_dates: false
+  min_valid_visits_eval: 2
+  constraints:
+    weeks_from_baseline:
+      type: numeric
+      min: 0.0
+      max: 210.0
+    AgeatVisit:
+      type: numeric
+      min: 55.0
+      max: 90.0
+  sampling_strategy: 'all'
+  train_coordinates_per_visit: 100000
+  normalize_values: 'minmax'
+  canonicalize_laterality: true
+  crop_before_resize: null
+  world_bbox: [512, 512]
+  sampling_bbox: null
+
+# MACUSTAR longitudinal FAF + 4 Enface 3D-OCT biomarker segmentations (same split & OCT FOV mask).
+macustar_faf_biomarkers_512:
+  <<: *macustar_slo_bio
+  dataset_name: macustar_faf_biomarkers
+  modalities: ['faf_path', 'biomarkers_path']
+  modality_roles:
+    faf_path: reconstruction
+    biomarkers_path: segmentation
+  primary_reconstruction_modality: faf_path
+
+# MACUSTAR longitudinal FAF + SLO + 4 Enface 3D-OCT biomarker segmentations (same split & OCT FOV mask).
+macustar_faf_slo_biomarkers_512:
+  <<: *macustar_slo_bio
+  dataset_name: macustar_faf_slo_biomarkers
+  modalities: ['faf_path', 'slo_path', 'biomarkers_path']
+  modality_roles:
+    faf_path: reconstruction
+    slo_path: reconstruction
+    biomarkers_path: segmentation
+  primary_reconstruction_modality: slo_path
+

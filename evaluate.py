@@ -9,14 +9,25 @@ from datetime import datetime
 from build_model import ModelBuilder
 from data_loading.dataset import validate_splits
 from utils import reconstruction_modalities, segmentation_modality, validate_modality_config
+from omega_tb_audit import (
+    register_tb_compare_link,
+    resolve_best_checkpoint_from_dir,
+    backfill_val_history_to_tb,
+    init_wandb_if_enabled,
+    DualTBWandbWriter,
+)
 
 def parse_args():
     parser = argparse.ArgumentParser(description="GAP-INR Standalone Validation & Evaluation Script")
     parser.add_argument("--checkpoint", type=str, required=True,
                         help="Path to a checkpoint .pth file, OR a run directory (with --select_by).")
-    parser.add_argument("--select_by", type=str, default=None, choices=["dice", "loss"],
-                        help="If --checkpoint is a run DIR, pick checkpoint_best.pth (dice) or "
-                             "checkpoint_best_loss.pth (loss). Ignored when --checkpoint is a file.")
+    parser.add_argument("--select_by", type=str, default="loss", choices=["dice", "loss"],
+                        help="If --checkpoint is a run DIR, pick checkpoint_best_loss.pth (loss, default) "
+                             "or checkpoint_best.pth (dice). Ignored when --checkpoint is a file.")
+    parser.add_argument("--run_name", type=str, default=None,
+                        help="Clean run label registered in runs/tb_compare/<run_name> for TensorBoard comparison.")
+    parser.add_argument("--tb_compare_dir", type=str, default=None,
+                        help="Unified directory for TensorBoard comparison symlinks (default: ./runs/tb_compare).")
     
     # Overrides for validation strategy
     parser.add_argument("--holdout_strategy", type=str, choices=["last", "specific", "leave_one_out", "none"],
@@ -45,6 +56,8 @@ def parse_args():
     
     # Overrides for optimisation parameters
     parser.add_argument("--epochs_val", type=int, help="Override the number of validation optimisation epochs")
+    parser.add_argument("--patience_val", type=int, default=None,
+                        help="Override val_early_stopping.patience during TTO (e.g. 15)")
     parser.add_argument("--lr_latent", type=float, help="Override validation learning rate for latents")
     parser.add_argument("--val_latent_init", type=str, choices=["random", "nearest_train", "population_mean"],
                         help="Override the validation latent initialisation strategy")
@@ -52,6 +65,10 @@ def parse_args():
                         help="Observed-visit reconstruction channels used to fit val/test latents, e.g. "
                              "'faf_path' for FAF+GA TTO or 'faf_path slo_path' for FAF+SLO+GA TTO. "
                              "GA supervision remains controlled by optimizer.seg_loss_val.")
+    parser.add_argument("--per_eye_tto", type=str, choices=["true", "false"], default=None,
+                        help="Enable ('true', default) or disable ('false') dynamic per-eye TTO early stopping.")
+    parser.add_argument("--seg_loss_val", type=str, choices=["true", "false"], default=None,
+                        help="Override optimizer.seg_loss_val (true = supervised context masks; false = label-free TTO).")
     
     # Resolution / sampling-grid override (INR is resolution-agnostic -> eval at any grid, no retrain)
     parser.add_argument("--config_data", type=str, default=None,
@@ -60,6 +77,8 @@ def parse_args():
                              "faf_ga_twovar_wktemporal_256 (extrap, IFN-matched) or _620 (interp).")
 
     # Output path
+    parser.add_argument("--wandb", "--logging", dest="logging", action="store_true", default=None,
+                        help="Enable Weights & Biases logging alongside TensorBoard")
     parser.add_argument("--output_dir", type=str, help="Override output directory for logging and figures")
     parser.add_argument("--test_latents", type=str, default=None,
                         help="Path to a frozen test-latents file (.pt) for REPRODUCIBLE evaluation. If it "
@@ -81,18 +100,9 @@ def main():
     # subdir (e.g. <run>/faf_ga_twovar_wktemporal_512_<ts>_loc/checkpoint_best.pth), so fall back
     # to a recursive search (shallowest match wins) when it is not at the top level.
     if os.path.isdir(args_cmd.checkpoint) and args_cmd.select_by:
-        _fname = "checkpoint_best_loss.pth" if args_cmd.select_by == "loss" else "checkpoint_best.pth"
-        _direct = os.path.join(args_cmd.checkpoint, _fname)
-        if os.path.exists(_direct):
-            args_cmd.checkpoint = _direct
-        else:
-            import glob as _glob
-            _hits = sorted(_glob.glob(os.path.join(args_cmd.checkpoint, "**", _fname), recursive=True),
-                           key=lambda p: (p.count(os.sep), p))
-            if not _hits:
-                raise FileNotFoundError(
-                    f"--select_by {args_cmd.select_by}: no {_fname} found under {args_cmd.checkpoint}")
-            args_cmd.checkpoint = _hits[0]
+        args_cmd.checkpoint = resolve_best_checkpoint_from_dir(
+            args_cmd.checkpoint, select_by=args_cmd.select_by
+        )
         print(f"[select_by={args_cmd.select_by}] -> {args_cmd.checkpoint}")
 
     if not os.path.exists(args_cmd.checkpoint):
@@ -182,6 +192,29 @@ def main():
         args["optimizer"]["tto_reconstruction_modalities"] = args_cmd.tto_reconstruction_modalities
         print(f"Overriding TTO reconstruction modalities -> {args_cmd.tto_reconstruction_modalities}")
 
+    # Default old checkpoints into clean TensorBoard mode + Original Paper TTO unless overridden
+    args.setdefault("tensorboard", {"clean_mode": True, "compare_dir": "./runs/tb_compare"})
+    es_cfg = args["optimizer"].setdefault("val_early_stopping", {"activate": True, "patience": 10})
+    es_cfg.setdefault("per_eye", False)
+    es_cfg.setdefault("visit_level_val", False)
+    es_cfg.setdefault("nested_refit", False)
+    es_cfg.setdefault("holdout_pixel_frac", 0.10)
+    es_cfg.setdefault("min_delta", 0.0)
+    if args_cmd.patience_val is not None:
+        es_cfg["patience"] = int(args_cmd.patience_val)
+        print(f"Overriding val_early_stopping.patience -> {es_cfg['patience']}")
+
+    if args_cmd.per_eye_tto is not None:
+        es_cfg["per_eye"] = (args_cmd.per_eye_tto.lower() == "true")
+        print(f"Overriding val_early_stopping.per_eye -> {es_cfg['per_eye']}")
+
+    if args_cmd.seg_loss_val is not None:
+        args["optimizer"]["seg_loss_val"] = (args_cmd.seg_loss_val.lower() == "true")
+        print(f"Overriding optimizer.seg_loss_val -> {args['optimizer']['seg_loss_val']}")
+
+    if args.get("validation") is not None and args_cmd.select_by:
+        args["validation"]["selection_metric"] = args_cmd.select_by
+
     if args_cmd.device is not None:
         args["device"] = args_cmd.device
     else:
@@ -197,7 +230,9 @@ def main():
     sets = validate_splits(args)
     lat = chkp.get("latents")
     indep = args.get("dataset", {}).get("independent_visits", False)
-    if lat is not None and not indep and len(sets.get("train", [])) and lat.shape[0] != len(sets["train"]):
+    aug_cfg = args.get("data_augmentation") or {}
+    virt_aug = bool(aug_cfg.get("activate", False) and aug_cfg.get("mode") == "virtual_eyes")
+    if lat is not None and not indep and not virt_aug and len(sets.get("train", [])) and lat.shape[0] != len(sets["train"]):
         print("\n" + "*" * 78)
         print(f"*** LEAKAGE WARNING: checkpoint has {lat.shape[0]} per-eye latents, but the current "
               f"config\n*** resolves {len(sets['train'])} TRAIN eyes. This checkpoint was trained on a "
@@ -240,11 +275,18 @@ def main():
             args["tb_writer"] = tb_writer_tmp
     print(f"Saved evaluation configuration to {eval_config_path}")
     
-    # Setup TensorBoard SummaryWriter
+    # Setup TensorBoard SummaryWriter + clean run link in runs/tb_compare
+    if args_cmd.logging:
+        args["logging"] = True
     tb_log_dir = os.path.join(args["output_dir"], "tb_logs")
-    args["tb_writer"] = SummaryWriter(log_dir=tb_log_dir)
+    default_label = f"{os.path.basename(chkp_dir)}_ep{chkp_epoch}_{args_cmd.select_by or 'chkp'}"
+    tb_label = args_cmd.run_name or default_label
+    args.pop("tb_writer", None)
+    wb_on = init_wandb_if_enabled(args, run_label=tb_label, config_dict=dict(args))
+    args["tb_writer"] = DualTBWandbWriter(SummaryWriter(log_dir=tb_log_dir), wandb_enabled=wb_on)
+    register_tb_compare_link(tb_log_dir, tb_label, args=args, compare_dir=args_cmd.tb_compare_dir)
+    backfill_val_history_to_tb(chkp_dir, args["tb_writer"])
     print(f"TensorBoard log directory: {tb_log_dir}")
-    
     # Configure ModelBuilder to load model and not run training. Point it at the checkpoint FILE, so
     # the weights evaluated are the ones in --checkpoint even when no checkpoint_epoch_<N>.pth sits
     # next to it (e.g. a checkpoint_best.pth copied on its own).

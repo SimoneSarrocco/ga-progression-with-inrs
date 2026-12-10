@@ -19,34 +19,13 @@ from torch.amp.grad_scaler import GradScaler
 from models.inr_decoder import INR_Decoder
 from data_loading.dataset import Data
 from utils import *
-from utils import _seg_change_map, _signed_diff_map, _seg_tpfpfn_map
-
-
-class _GatedImageWriter:
-    """Thin proxy over a TensorBoard SummaryWriter that forwards EVERYTHING (add_scalar,
-    add_text, add_histogram, flush, close, ...) EXCEPT image/figure logging, which is dropped
-    when `log_images` is False. This lets scalar curves -- metrics, losses, the checkpoint-
-    selection DICE/LOSS, the sensitivity-probe scalars -- stay dense every epoch while the heavy
-    per-eye/per-visit image dumps (which wrote ~900 MB/run and blew the disk quota) are throttled
-    to an every-Nth-validation cadence. Wrapping self.args['tb_writer'] once per epoch gates every
-    add_image call across validate() + both sensitivity probes at a single point."""
-
-    def __init__(self, writer, log_images=True):
-        object.__setattr__(self, '_writer', writer)
-        object.__setattr__(self, '_log_images', bool(log_images))
-
-    def add_image(self, *a, **k):
-        if self._log_images and self._writer is not None:
-            self._writer.add_image(*a, **k)
-
-
-    def add_figure(self, *a, **k):
-        if self._log_images and self._writer is not None:
-            self._writer.add_figure(*a, **k)
-
-    def __getattr__(self, name):
-        # Delegate any non-image method/attribute to the real writer.
-        return getattr(object.__getattribute__(self, '_writer'), name)
+from utils import _seg_change_map, _signed_diff_map, _seg_tpfpfn_map, _multilabel_seg_to_rgb
+from omega_tb_audit import (
+    is_clean_tb_mode,
+    log_standardized_val_epoch,
+    log_standardized_test_summary,
+    compute_split_dynamics_and_audit,
+)
 
 
 class ModelBuilder:
@@ -63,7 +42,7 @@ class ModelBuilder:
         self._temporal_key = self._get_temporal_key()
         self.reconstruction_cache = {}
         self._init_training()
-        self.global_steps = {'train': 0, 'val': 0}
+        self.global_steps = {'train': 0, 'val': 0, 'test': 0}
         self.global_val_steps_monotonic = 0
         # Anchor tensors for the TTA latent regulariser (set per split in _init_validation):
         # None -> regularise towards 0 (random init); tensor -> regularise towards that prior.
@@ -71,12 +50,15 @@ class ModelBuilder:
         # Held-out DICE and reconstruction(+segmentation) loss are both tracked; validation
         # configuration selects which one defines checkpoint_best.pth.
         self.best_val_dice = -float('inf')
-        self.best_val_epoch = -1
+        _loaded_ep = int((self.args.get('load_model') or {}).get('epoch', -1)) if (self.args.get('load_model') or {}).get('path') else -1
+        self.best_val_epoch = _loaded_ep if self.args['epochs']['train'] == 0 else -1
         self.best_val_loss = float('inf')
         self.best_val_loss_epoch = -1
         if self.args['epochs']['train'] > 0:
+            # runs self.train_on_data() if epochs.train>0
             self.train_on_data()
         if self.args.get('test', {}).get('activate', False):
+            # runs self.test() if test.activate is True
             self.test()
 
 
@@ -84,6 +66,7 @@ class ModelBuilder:
         """
         Dynamically resolve the temporal condition key from the dataset config.
         Returns the temporal_condition if set, otherwise the first enabled condition key.
+        By default: weeks_from_baseline is used as temporal condition in the model.
         """
         temporal_key = self.args['dataset'].get('temporal_condition')
         conditions = self.args['dataset'].get('conditions', {})
@@ -103,7 +86,8 @@ class ModelBuilder:
                          "Please specify 'temporal_condition' or enable at least one condition.")
 
     def create_subset_dataloader(self, split, indices):
-        """Creates a DataLoader for a subset of the dataset specified by indices."""
+        """Creates a DataLoader for a subset of the dataset specified by indices.
+        It is used to build TTO context loaders over opt_idcs."""
         # update_with_indices returns a copy of the dataset with only these rows
         subset_dataset = self.datasets[split].update_with_indices(indices)
         
@@ -117,67 +101,33 @@ class ModelBuilder:
         )
 
     def train_on_data(self):
-        self._in_training_loop = True
-        try:
-            if len(self.args['load_model']['path']) > 0: self.validate(epoch_train=0)
-            loss_hist_epochs = []
-            start_time = time.time()
-            for epoch in range(self.args['epochs']['train']):
-                epoch_start = time.time()
-                if self.args['optimizer']['re_init_latents']: self.re_init_latents()
-                loss, _ = self.train_epoch(epoch, split='train')
-                loss_hist_epochs.append(loss)
-                print(
-                    f"Training: Epoch: {epoch}, Loss: {loss:.4f}, AvgLoss: {np.mean(loss_hist_epochs):.4f}, "
-                    f"Epoch Time: {time.time() - epoch_start:.2f}s, Total Time: {time.time() - start_time:.2f}s")
-                # Throttle image/figure logging to an every-Nth-validation cadence (disk-quota guard).
-                # Scalars still log every epoch (the wrapper only drops add_image/add_figure); the heavy
-                # per-eye image dumps fire only on image epochs (+ always the final epoch).
-                _real_writer = self.args.get('tb_writer', None)
-                _gate_images = self._images_enabled_this_epoch(epoch)
-                if _real_writer is not None:
-                    self.args['tb_writer'] = _GatedImageWriter(_real_writer, _gate_images)
-                try:
-                    self.validate(epoch)
-                    self.run_time_sensitivity_probe(epoch)
-                    self.run_condition_sensitivity_probe(epoch)
-                finally:
-                    if _real_writer is not None:
-                        self.args['tb_writer'] = _real_writer
-                self._update_scheduler(split='train')
-
-            return np.mean(loss_hist_epochs)
-        finally:
-            self._in_training_loop = False
-
-    def _should_save_figures(self, epoch, split):
-        """Gate heavy matplotlib figure rendering/saving (disk + TB) on log_images_every during
-        training; always enabled for test split and standalone evaluate.py runs (unless explicitly
-        disabled via args['_disable_figures'], e.g. during Optuna HPO trials)."""
-        if self.args.get('_disable_figures', False):
-            return False
-        if split == 'test' or not getattr(self, '_in_training_loop', False):
-            return True
-        return self._images_enabled_this_epoch(epoch)
-
-    def _images_enabled_this_epoch(self, epoch):
-        """Decide whether THIS epoch may write images/figures to TensorBoard. Images log only on
-        every-Nth VALIDATION epoch (validation.log_images_every, in units of validations) and always
-        on the final training epoch. log_images_every <= 1 keeps the original every-validation
-        behaviour. Scalars are unaffected (logged every epoch regardless)."""
-        every = int(self.args.get('validation', {}).get('log_images_every', 1) or 1)
-        is_final = (epoch + 1) == self.args['epochs']['train']
-        if every <= 1 or is_final:
-            return True
-        validate_every = int(self.args.get('validate_every', 1) or 1)
-        is_val_epoch = (epoch + 1) % validate_every == 0
-        n_val = (epoch + 1) // validate_every          # 1-based index of this validation
-        return is_val_epoch and (n_val % every == 0)
+        """
+        Runs outer training over range(epochs.train): optionally calls validate(0) when resuming from load_model.path,
+        runs train_epoch(epoch, split='train'), wraps tb_writer in _GatedImageWriter according to
+        _images_enabled_this_epoch(epoch), runs validate(epoch), and steps the training LR scheduler.
+        Returns mean epoch training loss.
+        """
+        if len(self.args['load_model']['path']) > 0: self.validate(epoch_train=0)
+        loss_hist_epochs = []
+        start_time = time.time()
+        for epoch in range(self.args['epochs']['train']):
+            epoch_start = time.time()
+            if self.args['optimizer']['re_init_latents']: self.re_init_latents()
+            loss, _ = self.train_epoch(epoch, split='train')
+            self._last_train_loss = float(loss)
+            loss_hist_epochs.append(loss)
+            print(
+                f"Training: Epoch: {epoch}, Loss: {loss:.4f}, AvgLoss: {np.mean(loss_hist_epochs):.4f}, "
+                f"Epoch Time: {time.time() - epoch_start:.2f}s, Total Time: {time.time() - start_time:.2f}s")
+            self.validate(epoch)
+            self._update_scheduler(split='train')
+        return np.mean(loss_hist_epochs)
 
     def _load_best_decoder(self):
         """Load decoder weights (and the matching training latents) from 'checkpoint_best.pth' into
-        the 'train' split so the test pass uses the checkpoint selected by validation DICE or loss.
-        The latents matter for val_latent_init 'population_mean' / 'nearest_train', which read them.
+        the 'train' split so the test pass uses the checkpoint selected by validation DICE or val loss.
+        This matters for when we want to initialise the latents with 'population_mean' / 'nearest_train'
+        rather than randomly sampled from a standard Gaussian.
         Falls back to the current in-memory weights if the file is missing (e.g. save_model: false,
         or evaluate.py, which already loaded the requested checkpoint)."""
         best_path = os.path.join(self.args['output_dir'], 'checkpoint_best.pth')
@@ -230,6 +180,8 @@ class ModelBuilder:
             return self._run_pairwise_forecast(epoch_tag, tb_writer, grid_coords, grid_shape,
                                                 picked_test_subs, split='test')
 
+        test_eval_metrics_all = []
+        loo_holdout = None
         if test_support_k is not None:
             print(f"[test] support_k={int(test_support_k)}: fitting latent on the first "
                   f"{int(test_support_k)} visit(s) per eye, forecasting all later visits.")
@@ -237,12 +189,15 @@ class ModelBuilder:
                 epoch_tag, tb_writer, grid_coords, grid_shape, picked_test_subs,
                 holdout_position=None, tag_suffix=f'test_supportk{int(test_support_k)}',
                 split='test', support_k=test_support_k)
+            if getattr(self, '_last_round_eval_metrics', None):
+                test_eval_metrics_all.extend(self._last_round_eval_metrics)
         elif strategy == 'leave_one_out':
             max_visits = int(test_df.groupby('sub_id_int').size().max())
             print(f"\n[test] Leave-One-Out over {max_visits} visit position(s) on the test set "
                   f"(interpolation = non-last positions, extrapolation = last position).")
             loo_eval_metrics, dices = [], []
             loo_holdout = {}                         # {sub_id: {pos: recon_dict}} -- HELD-OUT pred per visit
+            last_adapted_latents = {}
             for ho_pos in range(1, max_visits + 1):
                 print(f"\n{'='*60}\n  TEST Leave-One-Out: holding out visit {ho_pos}/{max_visits}\n{'='*60}")
                 d = self._run_validation_round(
@@ -253,6 +208,11 @@ class ModelBuilder:
                     dices.append(d)
                 if getattr(self, '_last_round_eval_metrics', None):
                     loo_eval_metrics.extend(self._last_round_eval_metrics)
+                # Preserve each participating eye's adapted latent so eyes with < max_visits are
+                # never left with unadapted random noise after the final LOO round.
+                for _sid in ((getattr(self, '_eval_sets', {}) or {}).get('test_eval', {}) or {}):
+                    if not self.args['dataset'].get('independent_visits', False):
+                        last_adapted_latents[int(_sid)] = self.latents['test'].data[int(_sid)].detach().clone()
                 # accumulate THIS round's held-out prediction(s) (the eval visit) per subject/visit,
                 # so a combined timeline can always show a genuine hold-out prediction for every visit.
                 for _sid, _sd in ((getattr(self, '_eval_sets', {}) or {}).get('test_eval', {}) or {}).items():
@@ -260,6 +220,10 @@ class ModelBuilder:
                         loo_holdout.setdefault(_sid, {})[int(_pos)] = {
                             k: _rd.get(k) for k in ('gt_faf', 'pred_faf', 'gt_seg', 'pred_seg',
                                                     'psnr', 'ssim', 'dice', 'gt_area', 'pred_area', 'week')}
+            for _sid, _lat in last_adapted_latents.items():
+                self.latents['test'].data[int(_sid)].copy_(_lat)
+            self.reconstruction_cache = {}
+            test_eval_metrics_all = loo_eval_metrics
             # dump accumulated per-visit hold-out arrays to npz (one file per eye) for the standalone
             # hold-out-timeline figure (make_holdout_timeline.py).
             try:
@@ -283,7 +247,8 @@ class ModelBuilder:
                 print(f"\n{'='*60}\n  TEST Leave-One-Out AVERAGED held-out metrics "
                       f"({len(loo_eval_metrics)} held-out visits over {max_visits} positions)\n{'='*60}")
                 log_metrics(self.args, loo_eval_metrics, epoch_tag,
-                            split='test_eval_loo_avg', tb_writer=tb_writer)
+                            split='test_eval_loo_avg',
+                            tb_writer=None if is_clean_tb_mode(self.args) else tb_writer)
             test_dice = float(np.mean(dices)) if dices else None
         else:
             if strategy == 'specific':
@@ -295,24 +260,36 @@ class ModelBuilder:
             test_dice = self._run_validation_round(
                 epoch_tag, tb_writer, grid_coords, grid_shape, picked_test_subs,
                 holdout_position=ho_pos, tag_suffix='test', split='test')
+            if getattr(self, '_last_round_eval_metrics', None):
+                test_eval_metrics_all.extend(self._last_round_eval_metrics)
 
         # Future-state predictions for the test eyes (the clinical use case).
-        if not self.args['dataset'].get('independent_visits', False):
+        if not self.args['dataset'].get('independent_visits', False) and not is_clean_tb_mode(self.args):
             self._generate_novel_visits(epoch=epoch_tag, split='test', subject_ids=picked_test_subs,
                                         grid_coords=grid_coords, grid_shape=grid_shape, future=True)
 
         # Lesion-size analysis on the test set (reuses the cached test reconstructions from the
         # round above). label='_test' keeps its CSV/figures from overwriting the validation ones;
         # force_final=True enables per-eye progression plots + interpolated/extrapolated trajectories.
-        if self.args['dataset'].get('dataset_name') == 'faf_ga':
+        if self.args['dataset'].get('dataset_name') == 'omega':
             self.analyze_and_plot_lesion_sizes(epoch_tag, sets=['test_opt', 'test_eval'],
                                                label='_test', force_final=True)
             self.plot_seg_growth_figures(epoch_tag, 'test', picked_test_subs, label='_test')
+            compute_split_dynamics_and_audit(
+                self, split='test', subject_ids=picked_test_subs, epoch_tag=epoch_tag,
+                loo_holdout=loo_holdout, eval_metrics=test_eval_metrics_all,
+                log_tb_images=True, log_hparams=True, tb_writer=tb_writer,
+            )
+        else:
+            log_standardized_test_summary(
+                self, eval_metrics=test_eval_metrics_all, epoch_tag=epoch_tag,
+                tb_writer=tb_writer, log_hparams=True,
+            )
 
         if test_dice is not None:
             print(f"[test] Mean held-out DICE on test set: {test_dice:.4f} "
                   f"(decoder from epoch {self.best_val_epoch}).")
-            if tb_writer is not None:
+            if tb_writer is not None and not is_clean_tb_mode(self.args):
                 tb_writer.add_scalar("test/eval_dice_mean", test_dice, epoch_tag)
         return test_dice
 
@@ -450,12 +427,14 @@ class ModelBuilder:
             self.datasets[split].set_epoch(epoch)
         loss_hist_batches = []
         loss_component_accum = {}  # accumulate all loss components across batches to be able to log them separately into tensorboard
-        time_data_loader = time.time()
+        # time_data_loader = time.time()
         # Add overarching epoch progress bar using tqdm
         # pbar = tqdm(self.dataloaders[split], desc=f"Epoch {epoch} [{split}]")
-        tb_writer = self.args.get('tb_writer', None)
+        # tb_writer = self.args.get('tb_writer', None)
 
         for batch in self.dataloaders[split]:
+            # iterate batches and updating decoder+latents on 'train', or latents
+            # only on 'val'/'test' TTO.
             loss, loss_components = self.train_batch(batch, epoch, split, epoch_train=epoch_train, sub_writer=sub_writer)
             loss_hist_batches.append(loss)  # we store the average loss for each batch
             # Accumulate average loss components for each batch
@@ -474,11 +453,15 @@ class ModelBuilder:
                 log_loss(epoch_avg_loss, epoch, split='train_epoch', log=self.args['logging'], tb_writer=tb_writer, global_step=epoch)
 
         # Log epoch-averaged validation loss if in validation loop
-        if split == 'val' and epoch_train is not None:
+        if split == 'val' and epoch_train is not None and not is_clean_tb_mode(self.args):
             tb_writer = self.args.get('tb_writer', None)
             if sub_writer is not None:
+                # if a per-validation sub_writer exists, it logs at inner step (0, ..., epochs.val - 1) so each
+                # validation round gets its own separate inner convergence curve.
                 log_loss(epoch_avg_loss, epoch, split='val_inner', log=self.args['logging'], tb_writer=sub_writer, global_step=epoch)
             elif tb_writer is not None:
+                # otherwise, on the shared tb_writer, it offsets global_steps = epoch_train * val_epochs + epochs
+                # so later validation rounds do not overwrite steps 0...val_epochs-1 from earlier rounds.
                 val_epochs = self.args['epochs']['val']
                 global_step = epoch_train * val_epochs + epoch
                 log_loss(epoch_avg_loss, epoch, split='val_inner', log=self.args['logging'], tb_writer=tb_writer, global_step=global_step)
@@ -499,19 +482,22 @@ class ModelBuilder:
         n_smpls = self.args['n_samples']
         if split in ('val', 'test') and not self.args['optimizer'].get('seg_loss_val', True):
             # Test-time optimisation (val/test) fits the latent with the reconstruction loss only;
-            # the seg DICE is the held-out selection/early-stopping signal, not an optimisation target.
+            # the seg DICE is the held-out selection/early-stopping metric.
             seg_weight = 0.0
         else:
             seg_weight = self.args['optimizer']['seg_weight']
             if split == 'train':
+                # randomly setting the segmentation loss to 0 with probability zero_prob, to simulate a TT0 without segmentation also during training
                 zero_prob = self.args['optimizer'].get('seg_weight_zero_prob', 0.0)
                 if zero_prob > 0.0:
                     import random
                     if random.random() < zero_prob:
                         seg_weight = 0.0
+        # Moves (coords, values, conditions, idx_df, time_vals) to GPU and slices into chunks of n_samples (10,000
+        # coordinates per gradient step).
         coords_batch, values_batch, conditions_batch, idx_df_batch, time_batch = to_device(batch, device=self.device)
         sample_iterator = range(0, idx_df_batch.shape[0], n_smpls)  # idx_df_batch.shape[0] is the total number of samples in the batch/image
-        start_time = time.time()
+        # start_time = time.time()
         
         for i, smpls in enumerate(sample_iterator):
             self.optimizers[split].zero_grad()
@@ -520,7 +506,8 @@ class ModelBuilder:
             idx_df = idx_df_batch[smpls:smpls + n_smpls].squeeze()
             # with the following, during validation we let the model predict the conditions:
             # conditions = conditions_batch[smpls:smpls + n_smpls] if split == 'train' else self.conditions_val[idx_df] 
-            # with the following, during validation we use the ground truth conditions as we do during training rather than trying to learn them through the val optimisation loop
+            # with the following, during validation we use the ground truth conditions as we do during training
+            # rather than trying to learn them through the val optimisation loop
             conditions = conditions_batch[smpls:smpls + n_smpls]
             time_vals = time_batch[smpls:smpls + n_smpls]
 
@@ -557,23 +544,10 @@ class ModelBuilder:
             max_grad_norm = float(self.args['optimizer'].get('max_grad_norm', 0.0) or 0.0)
             if self.args['amp']:
                 self.grad_scalers[split].scale(loss['total']).backward()
-                if max_grad_norm > 0:
-                    self.grad_scalers[split].unscale_(self.optimizers[split])
-                    clip_params = (
-                        list(self.inr_decoder[split].parameters()) + [self.latents[split]]
-                        if split == 'train' else [self.latents[split]]
-                    )
-                    torch.nn.utils.clip_grad_norm_(clip_params, max_grad_norm)
                 self.grad_scalers[split].step(self.optimizers[split])
                 self.grad_scalers[split].update()
             else:
                 loss['total'].backward()
-                if max_grad_norm > 0:
-                    clip_params = (
-                        list(self.inr_decoder[split].parameters()) + [self.latents[split]]
-                        if split == 'train' else [self.latents[split]]
-                    )
-                    torch.nn.utils.clip_grad_norm_(clip_params, max_grad_norm)
                 self.optimizers[split].step()
 
             loss_hist_samples.append(loss['total'].item())  # we append the loss computed for each specific sample of coordinates of the same batch
@@ -590,21 +564,21 @@ class ModelBuilder:
 
             # Throttle batch-level scalar logging to every 50 global steps (train only)
             # and skip verbose per-visit stdout prints (epoch summary + tqdm already report progress).
-            if split == 'train' and (self.global_steps['train'] % 50 == 0):
+            if split == 'train' and (self.global_steps['train'] % 50 == 0) and not is_clean_tb_mode(self.args):
                 loss_components_running_avg = {key: np.mean(vals) for key, vals in loss_component_accum.items()}
                 log_loss(loss_components_running_avg, epoch, split='train_batch',
                          log=self.args['logging'], tb_writer=tb_writer, global_step=self.global_steps['train'])
                 
-        if split == 'val' and sub_writer is not None:
+        # if split == 'val' and sub_writer is not None:
             # 2F.1: Latent norm tracking
-            sub_id_val = idx_df_batch[0, 0].item()
-            latent_norm = self.latents['val'][sub_id_val].norm(p=2).item()
-            sub_writer.add_scalar("val_inner/latent_norm", latent_norm, epoch)
+            #  sub_id_val = idx_df_batch[0, 0].item()
+            # latent_norm = self.latents['val'][sub_id_val].norm(p=2).item()
+            # sub_writer.add_scalar("val_inner/latent_norm", latent_norm, epoch)
             
             # 2F.3: Latent gradient magnitude tracking
-            if self.latents['val'].grad is not None:
-                grad_norm = self.latents['val'].grad[sub_id_val].norm(p=2).item()
-                sub_writer.add_scalar("val_inner/latent_grad_norm", grad_norm, epoch)
+            # if self.latents['val'].grad is not None:
+            #    grad_norm = self.latents['val'].grad[sub_id_val].norm(p=2).item()
+            #    sub_writer.add_scalar("val_inner/latent_grad_norm", grad_norm, epoch)
 
         loss_components_avg = {key: np.mean(vals) for key, vals in loss_component_accum.items()}  # average over the whole batch
         return np.mean(loss_hist_samples), loss_components_avg  # we return the average loss for that batch
@@ -614,24 +588,28 @@ class ModelBuilder:
         Validate the model on the validation set, including:
         - generate training subjects (first 3) and compute eval metrics
         - generate validation subjects (whole validation set) and compute eval metrics
-        - save model state
+        - save model state.
         """
         validation_cfg = self.args.get('validation', {})
         train_eval_every = validation_cfg.get('train_eval_every', 1)
         has_seg = self.args['inr_decoder']['out_dim'][-1] > 0
-        selection_metric = validation_cfg.get(
-            'selection_metric', 'dice' if has_seg else 'loss'
-        ).lower()
+        selection_metric = validation_cfg.get('selection_metric', 'loss').lower()
         if selection_metric not in ('dice', 'loss'):
             raise ValueError("validation.selection_metric must be 'dice' or 'loss'")
         if selection_metric == 'dice' and not has_seg:
             raise ValueError("Dice checkpoint selection requires a segmentation output; use 'loss'.")
 
-        is_train_eval_epoch = (
-            train_eval_every > 0 and
-            ((epoch_train + 1) % train_eval_every == 0 or (epoch_train + 1) == self.args['epochs']['train'])
+        validate_every = int(self.args.get('validate_every', 1) or 1)
+        is_final_epoch = (epoch_train + 1) == self.args['epochs']['train']
+        is_val_epoch = (
+            ((epoch_train + 1) % validate_every == 0 or is_final_epoch)
+            and validation_cfg.get('activate', True)
         )
-        is_val_epoch = ((epoch_train + 1) % self.args['validate_every'] == 0 or (epoch_train + 1) == self.args['epochs']['train']) and validation_cfg.get('activate', True)
+        n_val = (epoch_train + 1) // validate_every
+        is_train_eval_epoch = (
+            train_eval_every > 0 and is_val_epoch and
+            (n_val % train_eval_every == 0 or is_final_epoch)
+        )
 
         if not (is_train_eval_epoch or is_val_epoch):
             return
@@ -658,31 +636,39 @@ class ModelBuilder:
                   f"for {len(picked_train_subs)} training subjects...")
 
             # for each visit of the 3 train patient-eyes, we reconstruct:
-            # current visit, baseline visit, metrics for FAF and GA segmentation, GA lesion area, image arrays (preds, refs, diff_intra, diff_long, gt_long_diff, gt_gt_diff)
+            # current visit, baseline visit, metrics for FAF and GA segmentation, GA lesion area, image arrays
+            # (preds, refs, diff_intra, diff_long, gt_long_diff, gt_gt_diff)
             # grouped per modality inside train_data['mods'], plus the flat per-visit reconstructions dict
             # train_data is cached into _eval_sets['train']
             
+            tb_verbose = None if is_clean_tb_mode(self.args) else tb_writer
             metrics_train, train_data = self._evaluate_visits(
-                train_indices, 'train', grid_coords, grid_shape, epoch=epoch_train, tb_writer=tb_writer
+                train_indices, 'train', grid_coords, grid_shape, epoch=epoch_train, tb_writer=tb_verbose
             )
+            # outputs are cached in self._eval_sets['train'] to use them later by analyze_and_plot_lesion_sizes
+            # metrics are written and logged into train/train_metrics_ep=<epoch>.json
             self._eval_sets['train'] = train_data
             log_metrics(self.args, metrics_train, epoch_train,
                         df=train_df, split='train',
-                        tb_writer=tb_writer)
+                        tb_writer=tb_verbose)
 
             # build and save tiled reconstruction figures
             # Figure 1: longitudinal reconstruction (only saved locally, no tensorboard) -->
             # row1 is predicted image at every visit in chronological order, row2 is matching GT image
+
             # Figure 2: longitudinal dynamics (only saved locally, no tensorboard) -->
             # only if diff_long exists: row1 is intra-visit error map (pred vs GT at that visit),
-            # row2 is temporal diff (pred current vs pred baseline) to see whether the model is actually modelling change over time rather than repeating a static image
+            # row2 is temporal diff (pred current vs pred baseline) to see whether the model is actually modelling
+            # change over time rather than repeating a static image.
+
             # Figure 3: GT baseline dynamics (saved locally and logged on tensorboard) -->
             # only if both gt_long_diff and gt_gt_diff exist: row1 is predicted follow-up vs GT baseline,
             # row2 is GT follow-up vs GT baseline, with per-column captions
-            # (DICE + predicted lesion area for row1, GT lesion area for row2, on the segmentation modality; PSNR/SSIM on the image modality).
+            # (DICE + predicted lesion area for row1, GT lesion area for row2, on the segmentation modality;
+            # PSNR/SSIM on the image modality).
 
-            if self._should_save_figures(epoch_train, 'train'):
-                self._log_reconstruction_figures(train_data, 'train', epoch_train, tb_writer, tensorboard_tag='existing_visits')
+            if not is_clean_tb_mode(self.args):
+                self._log_reconstruction_figures(train_data, 'train', epoch_train, tb_verbose, tensorboard_tag='existing_visits')
 
                 if not self.args['dataset'].get('independent_visits', False):
                     # In-between visits predictions on the picked training subjects (interpolation)
@@ -693,12 +679,11 @@ class ModelBuilder:
                     self._generate_novel_visits(epoch=epoch_train, split='train', subject_ids=picked_train_subs,
                                                 grid_coords=grid_coords, grid_shape=grid_shape, future=True)
 
-                # Generate and log summary figure for training subjects
-                if self.args['dataset'].get('dataset_name') == 'faf_ga':
-                    self.log_publication_reconstruction_figure(
-                        epoch_train, 'train', picked_train_subs, opt_idcs=train_indices, eval_idcs=[],
-                        subject_data=train_data
-                    )
+                # Always generate and log publication-ready progression timeline (GT + interp + extrap + diff/TP-FP-FN)
+                self.log_publication_reconstruction_figure(
+                    epoch_train, 'train', picked_train_subs, opt_idcs=train_indices, eval_idcs=[],
+                    subject_data=train_data
+                )
 
         # Validation branch
         if is_val_epoch:
@@ -711,13 +696,25 @@ class ModelBuilder:
                 return
             picked_val_subs = sorted(val_df['sub_id_int'].unique())
 
-            # Collect the held-out DICE from each round; its mean is the checkpoint-selection signal.
+            # Collect the held-out DICE from each round; its mean is the checkpoint-selection metric.
             val_eval_dices = []
+            val_loo_holdout = None
             if strategy == 'leave_one_out':
                 # Determine max number of visits across all val patient-eyes
                 max_visits = val_df.groupby('sub_id_int').size().max()
                 loo_eval_metrics = []  # accumulates every individual held-out visit's raw metric dict across all positions
+                val_loo_holdout = {}
+                last_val_latents = {}
+                # last_val_tref, last_val_spd = {}, {}
                 for ho_pos in range(1, max_visits + 1):
+                    # hold out one chronological visit position at a time
+                    # loops ho_pos from 1 to max_visits (tag_suffix = "holdout_V1" ... "holdout_V{max}").
+                    # In each round, _run_validation_round(..., missing_position='skip') resets the validation latents,
+                    # runs TT0 on all visits of each eye except ho_pos (skipping eyes that have fewer than ho_pos visits)
+                    # and scores the held-out visit ho_pos.
+                    # It collects each round's mean held-out DICE (val_eval_dices) and appends the individual held-out
+                    # visit metric dicts (_last_round_eval_metrics) into loo_eval_metrics.
+
                     print(f"\n{'='*60}")
                     print(f"  Leave-One-Out: holding out visit {ho_pos}/{max_visits}")
                     print(f"{'='*60}")
@@ -726,12 +723,30 @@ class ModelBuilder:
                         epoch_train, tb_writer, grid_coords, grid_shape,
                         picked_val_subs, holdout_position=ho_pos, tag_suffix=tag_suffix,
                         missing_position='skip'
-                    )  # d is the round's mean held-out DICE
+                    )  # d is this round's mean held-out DICE
                     if d is not None:
-                        val_eval_dices.append(d)
+                        val_eval_dices.append(d)  # append the average DICE from each round here
+
+                    # Because every _run_validation_round re initialises the entire self.latents['val'] bank to fresh
+                    # random noise, an eye with fewer than max_visits gets skipped in the final round(s) and would
+                    # otherwise end the loop with unadapted random noise. Saving each eye's most recently adapted/optimised
+                    # latent and copying it back guarantees downstream novel-visit and growth plots use adapted latents
+                    # for every eye.
+
                     # Collect this position's per-visit held-out metrics for the averaged table.
                     if getattr(self, '_last_round_eval_metrics', None):
                         loo_eval_metrics.extend(self._last_round_eval_metrics)
+                    for _sid, _sd in ((getattr(self, '_eval_sets', {}) or {}).get('val_eval', {}) or {}).items():
+                        if not self.args['dataset'].get('independent_visits', False):
+                            last_val_latents[int(_sid)] = self.latents['val'].data[int(_sid)].detach().clone()
+                        for _pos, _rd in (_sd.get('reconstructions', {}) or {}).items():
+                            val_loo_holdout.setdefault(_sid, {})[int(_pos)] = {
+                                k: _rd.get(k) for k in ('gt_faf', 'pred_faf', 'gt_seg', 'pred_seg',
+                                                        'psnr', 'ssim', 'dice', 'gt_area', 'pred_area', 'week')}
+                for _sid, _lat in last_val_latents.items():
+                    self.latents['val'].data[int(_sid)].copy_(_lat)
+                self.reconstruction_cache = {}
+
                 # Averaged-across-positions held-out metrics = mean over every (eye, hold-out position)
                 # held-out visit, the proper leave-one-out generalisation summary. Reuses log_metrics
                 # (TB scalars + JSON under split 'val_eval_loo_avg') with the flattened per-visit list.
@@ -739,7 +754,8 @@ class ModelBuilder:
                     print(f"\n{'='*60}\n  Leave-One-Out AVERAGED held-out metrics "
                           f"({len(loo_eval_metrics)} held-out visits over {max_visits} positions)\n{'='*60}")
                     log_metrics(self.args, loo_eval_metrics, epoch_train,
-                                split='val_eval_loo_avg', tb_writer=tb_writer)
+                                split='val_eval_loo_avg',
+                                tb_writer=None if is_clean_tb_mode(self.args) else tb_writer)
             else:
                 if strategy == 'specific':  # a specific visit is the held-out visit for evaluation
                     ho_pos = holdout_cfg.get('holdout_visit', None)
@@ -747,7 +763,8 @@ class ModelBuilder:
                 elif strategy == 'none':  # no visits for evaluation, all the available ones are used for optimisation
                     ho_pos = 'none'
                     tag_suffix = "holdout_none"
-                else:  # 'last' --> the last visit is always the held-out visit for evaluation (default strategy to save time)
+                else:  # 'last' --> the last visit is always the held-out visit for evaluation
+                    # (default strategy to save time and to use the whole patient history)
                     ho_pos = None
                     tag_suffix = "holdout_last"
 
@@ -762,14 +779,14 @@ class ModelBuilder:
             self._last_val_eval_dice = float(np.mean(val_eval_dices)) if val_eval_dices else None
 
             # Mean held-out combined LOSS (recon + seg) across the same held-out visits, the
-            # alternative single-number selection criterion. Pulled from the per-visit metric dicts.
+            # alternative selection criterion. Pulled from the per-visit metric dicts.
             _loss_metrics = (loo_eval_metrics if strategy == 'leave_one_out'
                              else (getattr(self, '_last_round_eval_metrics', None) or []))
             _losses = [m['LOSS'][0] for m in _loss_metrics
                        if isinstance(m, dict) and m.get('LOSS')]
             self._last_val_loss = float(np.mean(_losses)) if _losses else None
 
-            if not self.args['dataset'].get('independent_visits', False):
+            if not self.args['dataset'].get('independent_visits', False) and not is_clean_tb_mode(self.args):
                  # Novel visit generation (only once, independent of holdout strategy)
                  self._generate_novel_visits(epoch=epoch_train, split='val', subject_ids=picked_val_subs,
                                              grid_coords=grid_coords, grid_shape=grid_shape, future=True)
@@ -777,18 +794,24 @@ class ModelBuilder:
                                              grid_coords=grid_coords, grid_shape=grid_shape, future=False)
 
         # Analyse lesion sizes progression for FAF-GA dataset after each training and validation round
-        if is_val_epoch and self.args['dataset'].get('dataset_name') == 'faf_ga':
+        val_dynamics = None
+        if is_val_epoch and self.args['dataset'].get('dataset_name') == 'omega':
+            # reusing cached reconstructions to write lesion-area and monotonicity CSVs and cohort plots, optionally
+            # saves spatial growth-ring figures
             self.analyze_and_plot_lesion_sizes(epoch_train)
-            # GA-growth overlay/onset figures (per-eye models only; cheap for the few val eyes)
-            # samples 10 weeks from 0 to last_observed_week + 48
-            # at each week, reconstructs the visit and extracts the thresholded GA mask (on the first pass also a background FAF for the overlay)
-            # passes the sequence of (week, mask) pairs, the FAF background, and the mm2-per-pixel scale factor (via _lesion_px_area_mm2) to an external helper (save_seg_growth_figure)
-            # which renders a boundary overlay (mask contour coloured by week, visualising spatial GA growth direction, not just area) plus a per-pixel "onset" map (roughly: at which week did each pixel first become GA)
-            # it's purely a qualitative growth visualisation, only saved to disk
-            self.plot_seg_growth_figures(epoch_train, 'val', picked_val_subs)
+            if not is_clean_tb_mode(self.args):
+                self.plot_seg_growth_figures(epoch_train, 'val', picked_val_subs)
+            val_dynamics = compute_split_dynamics_and_audit(
+                self, split='val', subject_ids=picked_val_subs, epoch_tag=epoch_train,
+                loo_holdout=val_loo_holdout, eval_metrics=_loss_metrics,
+                log_tb_images=False, log_hparams=False, tb_writer=None,
+            )
 
         if is_val_epoch:
-            self.save_state(epoch_train)
+            if validation_cfg.get('save_periodic_checkpoints', True):
+                self.save_state(epoch_train)
+            else:
+                self.save_state(epoch_train, split='train', filename='checkpoint_last.pth')
 
             # Track both generalisation signals. validation.selection_metric chooses which one writes
             # checkpoint_best.pth and drives the final test decoder; the other remains available as an
@@ -797,6 +820,7 @@ class ModelBuilder:
             if val_eval_dice is not None:
                 if val_eval_dice > self.best_val_dice:
                     self.best_val_dice = val_eval_dice
+                    self.save_state(epoch_train, split='train', filename='checkpoint_best_dice.pth')
                     if selection_metric == 'dice':
                         self.best_val_epoch = epoch_train
                         self.save_state(epoch_train, split='train', filename='checkpoint_best.pth')
@@ -805,7 +829,7 @@ class ModelBuilder:
                 elif selection_metric == 'dice':
                     print(f"[checkpoint] val-eval DICE {val_eval_dice:.4f} (best {self.best_val_dice:.4f} "
                           f"@ epoch {self.best_val_epoch}); keeping previous best.")
-                if tb_writer is not None:
+                if tb_writer is not None and not is_clean_tb_mode(self.args):
                     tb_writer.add_scalar("val/eval_dice_mean", val_eval_dice, epoch_train)
                     tb_writer.add_scalar("val/best_eval_dice", self.best_val_dice, epoch_train)
 
@@ -824,38 +848,12 @@ class ModelBuilder:
                 elif selection_metric == 'loss':
                     print(f"[checkpoint] val-eval LOSS {val_eval_loss:.4f} (best {self.best_val_loss:.4f} "
                           f"@ epoch {self.best_val_loss_epoch}); keeping previous best.")
-                if tb_writer is not None:
+                if tb_writer is not None and not is_clean_tb_mode(self.args):
                     tb_writer.add_scalar("val/eval_loss_mean", val_eval_loss, epoch_train)
                     tb_writer.add_scalar("val/best_eval_loss", self.best_val_loss, epoch_train)
 
-            # Optional external callback (e.g. Optuna intermediate reporting & pruning).
-            # No-op unless args['_epoch_callback'] is supplied.
-            epoch_cb = self.args.get('_epoch_callback')
-            if callable(epoch_cb):
-                raw_m = getattr(self, '_last_round_eval_metrics', None) or []
-
-                def _agg_metric(key):
-                    vals = []
-                    for r in raw_m:
-                        v = r.get(key)
-                        if isinstance(v, (list, tuple)):
-                            v = v[0] if v else np.nan
-                        if isinstance(v, (int, float)) and not np.isnan(v):
-                            vals.append(float(v))
-                    return float(np.mean(vals)) if vals else float('nan')
-
-                epoch_cb(int(epoch_train), {
-                    'epoch': int(epoch_train),
-                    'DICE': float(val_eval_dice) if val_eval_dice is not None else _agg_metric('DICE'),
-                    'LOSS': float(val_eval_loss) if val_eval_loss is not None else _agg_metric('LOSS'),
-                    'PSNR': _agg_metric('PSNR'),
-                    'SSIM': _agg_metric('SSIM'),
-                    'LPIPS': _agg_metric('LPIPS'),
-                    'HD': _agg_metric('HD'),
-                })
-
     def _lesion_px_area_mm2(self, row_dict):
-        """SINGLE SOURCE OF TRUTH for mm^2-per-GA-pixel. = ScaleXSlo*ScaleYSlo (native mm/px) * rf,
+        """mm^2-per-GA-pixel. = ScaleXSlo*ScaleYSlo (native mm/px) * rf,
         where rf = (crop_before_resize/world_bbox)^2 corrects for the 620->512 downsample: each grid
         pixel on the world_bbox(=512) image covers (crop/world)^2 more physical area than a native
         pixel. EVERY lesion-area computation (existing, interpolated, extrapolated, trajectory,
@@ -1010,7 +1008,7 @@ class ModelBuilder:
                 mean_drop = float(sub['pred_decrease_mm2'].mean())
                 print(f"  [monotonicity:{set_name}] eyes with shrinking pred GA: {viol_frac*100:.0f}% "
                       f"| mean total decrease: {mean_drop:.3f} mm^2")
-                if tb_writer is not None:
+                if tb_writer is not None and not is_clean_tb_mode(self.args):
                     tb_writer.add_scalar(f"lesion_monotonicity/{set_name}/pred_violation_fraction", viol_frac, epoch_train)
                     tb_writer.add_scalar(f"lesion_monotonicity/{set_name}/pred_mean_decrease_mm2", mean_drop, epoch_train)
 
@@ -1065,7 +1063,7 @@ class ModelBuilder:
                 mae = float(np.mean(abs_errs)) if abs_errs else float('nan')
                 # Log to TensorBoard so each run shows a held-out lesion-area MAE curve alongside
                 # DICE/PSNR/SSIM. val_eval = hold-out visit (the predicted-lesion-size metric).
-                if tb_writer is not None and abs_errs:
+                if tb_writer is not None and abs_errs and not is_clean_tb_mode(self.args):
                     tb_writer.add_scalar(f"lesion_area_MAE/{set_name}", mae, epoch_train)
                 n_eyes = len(subjects)
                 ax.set_title(f"{set_titles[set_name]}  (n={n_eyes} eyes)\nlesion-area MAE = {mae:.3f} mm$^2$",
@@ -1290,6 +1288,9 @@ class ModelBuilder:
                     spine.set_linewidth(2.5)
                     spine.set_linestyle((0, (5, 5)))
 
+        has_seg = (seg_modality is not None) and (self.args['inr_decoder']['out_dim'][-1] > 0)
+        is_ml_seg = has_seg and is_multilabel_seg(self.args)
+
         _newvisit_rows = []                        # new-timepoint predicted GA areas (--new-csv schema)
         # Optional: dump NEW-visit FAF/mask cases (no GT) for make_trajectory.py --new-root.
         for sub_id in subject_ids:
@@ -1303,12 +1304,17 @@ class ModelBuilder:
             
             actual_visits = []
             actual_rows = []
+            eye_valid_fov = None
+            has_mm_scale = False
             
             # 1. Gather actual GT and predictions
             for idx, row in sorted_sub_df.iterrows():
                 row_dict = row.to_dict()
                 weeks = float(row_dict.get('weeks_from_baseline', 0.0))
                 actual_rows.append(row_dict)
+                row_has_mm = ('ScaleXSlo' in row_dict and 'ScaleYSlo' in row_dict
+                              and pd.notna(row_dict.get('ScaleXSlo')) and pd.notna(row_dict.get('ScaleYSlo')))
+                has_mm_scale = has_mm_scale or row_has_mm
 
                 # POSITIONAL index: opt_idcs / eval_idcs and the reconstruction cache are all keyed
                 # positionally (df.iloc), while iterrows() yields the index LABEL. Convert once so the
@@ -1334,6 +1340,8 @@ class ModelBuilder:
                 pred_recon = {}
                 gt_seg = None
                 pred_seg = None
+                gt_seg_vis = None
+                pred_seg_vis = None
 
                 if subject_data is not None and sub_id in subject_data and pos in subject_data[sub_id]['reconstructions']:
                     recon_dict = subject_data[sub_id]['reconstructions'][pos]
@@ -1348,9 +1356,13 @@ class ModelBuilder:
                             pred_recon[mod] = recon_dict.get('pred_faf')
                     gt_seg = recon_dict.get('gt_seg')
                     pred_seg = recon_dict.get('pred_seg')
+                    gt_seg_vis = recon_dict.get('gt_seg_vis', gt_seg)
+                    pred_seg_vis = recon_dict.get('pred_seg_vis', pred_seg)
+                    if eye_valid_fov is None and recon_dict.get('valid_fov') is not None:
+                        eye_valid_fov = recon_dict.get('valid_fov')
 
-                gt_loaded_ok = all(gt_recon.get(mod) is not None for mod in recon_modalities) and gt_seg is not None
-                pred_loaded_ok = all(pred_recon.get(mod) is not None for mod in recon_modalities) and pred_seg is not None
+                gt_loaded_ok = all(gt_recon.get(mod) is not None for mod in recon_modalities) and (not has_seg or gt_seg is not None)
+                pred_loaded_ok = all(pred_recon.get(mod) is not None for mod in recon_modalities) and (not has_seg or pred_seg is not None)
                 if not (gt_loaded_ok and pred_loaded_ok):
                     # Fallback: Load GT modalities on the fly
                     try:
@@ -1360,8 +1372,19 @@ class ModelBuilder:
                                 mod_path, is_seg=False, patient_stats=patient_stats,
                                 mod_index=recon_channels[mod], args=self.args)
 
-                        seg_path = self.datasets[split].resolve_path(row_dict, seg_modality)
-                        gt_seg = load_2d_modality(seg_path, is_seg=True, patient_stats=patient_stats, args=self.args)
+                        if has_seg:
+                            seg_path = self.datasets[split].resolve_path(row_dict, seg_modality)
+                            gt_seg_raw = load_2d_modality(seg_path, is_seg=True, patient_stats=patient_stats,
+                                                          args=self.args, row_dict=row_dict)
+                            if is_ml_seg:
+                                v_fov = gt_seg_raw[..., 0] >= 0.0
+                                if eye_valid_fov is None:
+                                    eye_valid_fov = v_fov
+                                gt_seg_vis = _multilabel_seg_to_rgb(gt_seg_raw, valid_mask=v_fov)
+                                gt_seg = ((gt_seg_raw > 0.5).any(axis=-1) & v_fov).astype(np.float32)
+                            else:
+                                gt_seg = gt_seg_raw
+                                gt_seg_vis = gt_seg_raw
                     except Exception as e:
                         print(f"Warning: Failed to load GT modalities for {eye_id} at week {weeks}: {e}")
                         continue
@@ -1373,13 +1396,22 @@ class ModelBuilder:
                         volume_inf = self._reconstruct_visit(row_dict, latent_idx, grid_coords, grid_shape, split=split)
                         pred_images = self._extract_modality_images(volume_inf)
                         pred_recon = {mod: pred_images[mod] for mod in recon_modalities}
-                        pred_seg = pred_images[seg_modality]
+                        if has_seg:
+                            pred_seg_vis = pred_images[seg_modality]
+                            if is_ml_seg:
+                                dec_s = self.inr_decoder.get(split) or self.inr_decoder['train']
+                                raw_p = typecheck_img(volume_inf)[..., dec_s.sr_dims:dec_s.sr_dims + dec_s.n_seg_channels]
+                                v_fov = eye_valid_fov if eye_valid_fov is not None else np.ones(raw_p.shape[:2], dtype=bool)
+                                pred_seg_vis = _multilabel_seg_to_rgb(raw_p, valid_mask=v_fov)
+                                pred_seg = ((raw_p > 0.5).any(axis=-1) & v_fov).astype(np.float32)
+                            else:
+                                pred_seg = pred_seg_vis
                     except Exception as e:
                         print(f"Warning: Failed to reconstruct visit for {eye_id} at week {weeks}: {e}")
                         continue
 
                 def _crop_gt_to_pred(gt, pred):
-                    if gt.shape == pred.shape:
+                    if gt.shape[:2] == pred.shape[:2]:
                         return gt
                     h_start = max(0, (gt.shape[0] - pred.shape[0]) // 2)
                     w_start = max(0, (gt.shape[1] - pred.shape[1]) // 2)
@@ -1387,7 +1419,9 @@ class ModelBuilder:
 
                 for mod in recon_modalities:
                     gt_recon[mod] = _crop_gt_to_pred(gt_recon[mod], pred_recon[mod])
-                gt_seg = _crop_gt_to_pred(gt_seg, pred_seg)
+                if has_seg:
+                    gt_seg = _crop_gt_to_pred(gt_seg, pred_seg)
+                    gt_seg_vis = _crop_gt_to_pred(gt_seg_vis, pred_seg_vis)
 
                 # Metrics & lesion sizes: reuse the values cached during evaluation if present
                 # (single source of truth, no recompute); otherwise compute them here.
@@ -1408,18 +1442,27 @@ class ModelBuilder:
                     recon_metrics[mod] = {'PSNR': psnr, 'SSIM': ssim}
                     diff_recon[mod] = _signed_diff_map(pred_recon[mod], gt_recon[mod])
 
-                dice = rd.get('dice')
-                if dice is None:
-                    dice = compute_dice(pred_seg, gt_seg, bg_label)
-                diff_seg = _seg_tpfpfn_map(pred_seg, gt_seg)
-
-                _px_mm2 = self._lesion_px_area_mm2(row_dict)
-                gt_area = rd.get('gt_area')
-                if gt_area is None:
-                    gt_area = np.sum(gt_seg > 0.5) * _px_mm2
-                pred_area = rd.get('pred_area')
-                if pred_area is None:
-                    pred_area = np.sum(pred_seg > 0.5) * _px_mm2
+                if has_seg:
+                    dice = rd.get('dice')
+                    if dice is None:
+                        dice = compute_dice(pred_seg, gt_seg, bg_label)
+                    diff_seg = _seg_tpfpfn_map(pred_seg, gt_seg)
+                    if row_has_mm and not is_ml_seg:
+                        _px_mm2 = self._lesion_px_area_mm2(row_dict)
+                        gt_area = rd.get('gt_area')
+                        if gt_area is None:
+                            gt_area = np.sum(gt_seg > 0.5) * _px_mm2
+                        pred_area = rd.get('pred_area')
+                        if pred_area is None:
+                            pred_area = np.sum(pred_seg > 0.5) * _px_mm2
+                    else:
+                        gt_area = None
+                        pred_area = None
+                else:
+                    dice = None
+                    diff_seg = None
+                    gt_area = None
+                    pred_area = None
 
                 actual_visits.append({
                     'week': weeks,
@@ -1427,8 +1470,8 @@ class ModelBuilder:
                     'pred_recon': pred_recon,
                     'diff_recon': diff_recon,
                     'recon_metrics': recon_metrics,
-                    'gt_seg': gt_seg,
-                    'pred_seg': pred_seg,
+                    'gt_seg': gt_seg_vis,
+                    'pred_seg': pred_seg_vis,
                     'diff_seg': diff_seg,
                     'dice': dice,
                     'gt_border': gt_border,
@@ -1455,22 +1498,31 @@ class ModelBuilder:
                 for w in pred_weeks_int:
                     new_row = self._get_interpolated_row_dict(actual_rows, w)
                     pred_imgs = self._cached_reconstruction(
-                        new_row, sub_id, w, self.latents[split][sub_id:sub_id + 1],
+                        new_row, sub_id, w, int(sub_id),
                         grid_coords, grid_shape, split)
                     if pred_imgs is None:
                         continue
                     
                     pred_recon = {mod: pred_imgs[mod] for mod in recon_modalities}
-                    pred_seg = pred_imgs[seg_modality]
                     gt_recon = {mod: np.zeros_like(pred_recon[mod]) for mod in recon_modalities}
                     diff_recon = {
-                        mod: np.zeros((*pred_recon[mod].shape, 3), dtype=np.float32)
+                        mod: np.zeros((*pred_recon[mod].shape[:2], 3), dtype=np.float32)
                         for mod in recon_modalities
                     }
-                    blank_seg = np.zeros_like(pred_seg)
-                    blank_diff_seg = np.zeros((*blank_seg.shape, 3), dtype=np.float32)
-
-                    pred_area = np.sum(pred_seg > 0.5) * self._lesion_px_area_mm2(new_row)
+                    if has_seg:
+                        pred_seg_vis = pred_imgs[seg_modality]
+                        if is_ml_seg and eye_valid_fov is not None and pred_seg_vis.ndim == 3 and eye_valid_fov.shape == pred_seg_vis.shape[:2]:
+                            pred_seg_vis = pred_seg_vis.copy()
+                            pred_seg_vis[~eye_valid_fov] = 0.08
+                        blank_seg = np.zeros_like(pred_seg_vis)
+                        blank_diff_seg = np.zeros((*pred_seg_vis.shape[:2], 3), dtype=np.float32)
+                        pred_area = (np.sum(pred_seg_vis > 0.5) * self._lesion_px_area_mm2(new_row)
+                                     if (has_mm_scale and not is_ml_seg) else None)
+                    else:
+                        pred_seg_vis = None
+                        blank_seg = None
+                        blank_diff_seg = None
+                        pred_area = None
 
                     interpolated_visits.append({
                         'week': w,
@@ -1481,7 +1533,7 @@ class ModelBuilder:
                             mod: {'PSNR': None, 'SSIM': None} for mod in recon_modalities
                         },
                         'gt_seg': blank_seg,
-                        'pred_seg': pred_seg,
+                        'pred_seg': pred_seg_vis,
                         'diff_seg': blank_diff_seg,
                         'dice': None,
                         'gt_border': 'none',
@@ -1500,22 +1552,31 @@ class ModelBuilder:
                 for w in pred_weeks_ext:
                     new_row = self._get_interpolated_row_dict(actual_rows, w)
                     pred_imgs = self._cached_reconstruction(
-                        new_row, sub_id, w, self.latents[split][sub_id:sub_id + 1],
+                        new_row, sub_id, w, int(sub_id),
                         grid_coords, grid_shape, split)
                     if pred_imgs is None:
                         continue
                     
                     pred_recon = {mod: pred_imgs[mod] for mod in recon_modalities}
-                    pred_seg = pred_imgs[seg_modality]
                     gt_recon = {mod: np.zeros_like(pred_recon[mod]) for mod in recon_modalities}
                     diff_recon = {
-                        mod: np.zeros((*pred_recon[mod].shape, 3), dtype=np.float32)
+                        mod: np.zeros((*pred_recon[mod].shape[:2], 3), dtype=np.float32)
                         for mod in recon_modalities
                     }
-                    blank_seg = np.zeros_like(pred_seg)
-                    blank_diff_seg = np.zeros((*blank_seg.shape, 3), dtype=np.float32)
-
-                    pred_area = np.sum(pred_seg > 0.5) * self._lesion_px_area_mm2(new_row)
+                    if has_seg:
+                        pred_seg_vis = pred_imgs[seg_modality]
+                        if is_ml_seg and eye_valid_fov is not None and pred_seg_vis.ndim == 3 and eye_valid_fov.shape == pred_seg_vis.shape[:2]:
+                            pred_seg_vis = pred_seg_vis.copy()
+                            pred_seg_vis[~eye_valid_fov] = 0.08
+                        blank_seg = np.zeros_like(pred_seg_vis)
+                        blank_diff_seg = np.zeros((*pred_seg_vis.shape[:2], 3), dtype=np.float32)
+                        pred_area = (np.sum(pred_seg_vis > 0.5) * self._lesion_px_area_mm2(new_row)
+                                     if (has_mm_scale and not is_ml_seg) else None)
+                    else:
+                        pred_seg_vis = None
+                        blank_seg = None
+                        blank_diff_seg = None
+                        pred_area = None
 
                     extrapolated_visits.append({
                         'week': w,
@@ -1526,7 +1587,7 @@ class ModelBuilder:
                             mod: {'PSNR': None, 'SSIM': None} for mod in recon_modalities
                         },
                         'gt_seg': blank_seg,
-                        'pred_seg': pred_seg,
+                        'pred_seg': pred_seg_vis,
                         'diff_seg': blank_diff_seg,
                         'dice': None,
                         'gt_border': 'none',
@@ -1541,9 +1602,10 @@ class ModelBuilder:
             # trajectory figure (plot_lesion_size_trajectories.py --new-csv). Same _lesion_px_area_mm2
             # convention as the observed/held-out lesion CSV -> directly comparable scale.
             for _v in interpolated_visits + extrapolated_visits:
-                _kind = 'interp' if _v['status'] == 'interpolated' else 'extrap'
-                _newvisit_rows.append({'Patient_Eye': eye_id, 'Weeks': float(_v['week']),
-                                       'Pred_Area_mm2': _v['pred_area'], 'Kind': _kind})
+                if _v.get('pred_area') is not None:
+                    _kind = 'interp' if _v['status'] == 'interpolated' else 'extrap'
+                    _newvisit_rows.append({'Patient_Eye': eye_id, 'Weeks': float(_v['week']),
+                                           'Pred_Area_mm2': _v['pred_area'], 'Kind': _kind})
 
             combined_visits = actual_visits + interpolated_visits + extrapolated_visits
             combined_visits.sort(key=lambda x: (x['week'], x['status'] != 'actual'))
@@ -1585,7 +1647,7 @@ class ModelBuilder:
                     ax.set_title(v['label'], color=v_color, fontsize=12, fontweight='semibold')
                     if v['gt_area'] is not None:
                         ax.set_xlabel(f"GT Size: {v['gt_area']:.2f} mm²", color=v_color, fontsize=10, fontweight='semibold')
-                    else:
+                    elif has_seg and has_mm_scale and not is_ml_seg:
                         ax.set_xlabel("GT Size: N/A", color=v_color, fontsize=10, fontweight='semibold')
 
                     ax = axes_recon[1, col_idx]
@@ -1629,63 +1691,67 @@ class ModelBuilder:
                     plt.close(fig_recon)
             
             # --- 2. Plot Segmentation combined timeline figure ---
-            fig_seg, axes_seg = plt.subplots(3, K, figsize=(3.5 * K, 9), squeeze=False)
-            fig_seg.patch.set_facecolor('white')
-            fig_seg.suptitle(f"Segmentation Timeline: {eye_id} (Split: {split}) - Epoch {epoch}", color='black', fontsize=16, fontweight='bold', y=0.96)
-            
-            for col_idx, v in enumerate(combined_visits):
-                v_color = status_color.get(v['status'], color)
-                # Row 1: GT Seg
-                ax = axes_seg[0, col_idx]
-                ax.imshow(v['gt_seg'], cmap='gray', vmin=0, vmax=1)
-                ax.set_facecolor('white')
-                ax.set_xticks([])
-                ax.set_yticks([])
-                set_axis_border(ax, v['gt_border'], v_color)
-                ax.set_title(v['label'], color=v_color, fontsize=12, fontweight='semibold')
-                if v['gt_area'] is not None:
-                    ax.set_xlabel(f"GT Size: {v['gt_area']:.2f} mm²", color=v_color, fontsize=10, fontweight='semibold')
-                else:
-                    ax.set_xlabel("GT Size: N/A", color=v_color, fontsize=10, fontweight='semibold')
+            if has_seg:
+                fig_seg, axes_seg = plt.subplots(3, K, figsize=(3.5 * K, 9), squeeze=False)
+                fig_seg.patch.set_facecolor('white')
+                fig_seg.suptitle(f"Segmentation Timeline: {eye_id} (Split: {split}) - Epoch {epoch}", color='black', fontsize=16, fontweight='bold', y=0.96)
 
-                # Row 2: Pred Seg
-                ax = axes_seg[1, col_idx]
-                ax.imshow(v['pred_seg'], cmap='gray', vmin=0, vmax=1)
-                ax.set_facecolor('white')
-                ax.set_xticks([])
-                ax.set_yticks([])
-                set_axis_border(ax, status_style.get(v['status'], 'solid'), v_color)
-                if v['dice'] is not None:
-                    ax.set_xlabel(f"Dice: {v['dice']:.2f}\nPred Size: {v['pred_area']:.2f} mm²", color=v_color, fontsize=10, fontweight='semibold')
-                else:
-                    ax.set_xlabel(f"({v['status'].capitalize()})\nPred Size: {v['pred_area']:.2f} mm²", color=v_color, fontsize=10, fontweight='semibold')
+                for col_idx, v in enumerate(combined_visits):
+                    v_color = status_color.get(v['status'], color)
+                    # Row 1: GT Seg
+                    ax = axes_seg[0, col_idx]
+                    ax.imshow(v['gt_seg'], cmap='gray', vmin=0, vmax=1)
+                    ax.set_facecolor('white')
+                    ax.set_xticks([])
+                    ax.set_yticks([])
+                    set_axis_border(ax, v['gt_border'], v_color)
+                    ax.set_title(v['label'], color=v_color, fontsize=12, fontweight='semibold')
+                    if v['gt_area'] is not None:
+                        ax.set_xlabel(f"GT Size: {v['gt_area']:.2f} mm²", color=v_color, fontsize=10, fontweight='semibold')
+                    elif has_mm_scale and not is_ml_seg:
+                        ax.set_xlabel("GT Size: N/A", color=v_color, fontsize=10, fontweight='semibold')
 
-                # Row 3: TP/FP/FN Change Map
-                ax = axes_seg[2, col_idx]
-                ax.imshow(v['diff_seg'])
-                ax.set_facecolor('white')
-                ax.set_xticks([])
-                ax.set_yticks([])
-                set_axis_border(ax, 'none', v_color)
+                    # Row 2: Pred Seg
+                    ax = axes_seg[1, col_idx]
+                    ax.imshow(v['pred_seg'], cmap='gray', vmin=0, vmax=1)
+                    ax.set_facecolor('white')
+                    ax.set_xticks([])
+                    ax.set_yticks([])
+                    set_axis_border(ax, status_style.get(v['status'], 'solid'), v_color)
+                    seg_size_txt = f"\nPred Size: {v['pred_area']:.2f} mm²" if v.get('pred_area') is not None else ""
+                    if v['dice'] is not None:
+                        ax.set_xlabel(f"Dice: {v['dice']:.2f}{seg_size_txt}", color=v_color, fontsize=10, fontweight='semibold')
+                    else:
+                        ax.set_xlabel(f"({v['status'].capitalize()}){seg_size_txt}", color=v_color, fontsize=10, fontweight='semibold')
 
-                if col_idx == 0:
-                    axes_seg[0, col_idx].set_ylabel("Seg GT", color='black', fontsize=12, fontweight='bold')
-                    axes_seg[1, col_idx].set_ylabel("Seg Pred", color='black', fontsize=12, fontweight='bold')
-                    axes_seg[2, col_idx].set_ylabel("TP/FP/FN Map", color='black', fontsize=12, fontweight='bold')
+                    # Row 3: TP/FP/FN Change Map
+                    ax = axes_seg[2, col_idx]
+                    ax.imshow(v['diff_seg'])
+                    ax.set_facecolor('white')
+                    ax.set_xticks([])
+                    ax.set_yticks([])
+                    set_axis_border(ax, 'none', v_color)
 
-            fig_seg.text(0.5, 0.02, legend_txt, color='black', fontsize=10, ha='center', style='italic')
-            plt.tight_layout(rect=[0.05, 0.05, 0.95, 0.93])
-            try:
-                filepath_seg = os.path.join(pub_dir, f"subject_{eye_id}_seg{sfx}_epoch_{epoch}.png")
-                plt.savefig(filepath_seg, dpi=150, bbox_inches='tight', facecolor='white')
-                # Log to TensorBoard
-                if tb_writer is not None:
-                    fig_seg.canvas.draw()
-                    rgba = fig_seg.canvas.buffer_rgba()
-                    img_arr = np.asarray(rgba)[..., :3]
-                    tb_writer.add_image(f"{split}/publication_figures/{eye_id}/seg{sfx}", img_arr, global_step=epoch, dataformats='HWC')
-            finally:
-                plt.close(fig_seg)
+                    if col_idx == 0:
+                        axes_seg[0, col_idx].set_ylabel("Seg GT", color='black', fontsize=12, fontweight='bold')
+                        axes_seg[1, col_idx].set_ylabel("Seg Pred", color='black', fontsize=12, fontweight='bold')
+                        axes_seg[2, col_idx].set_ylabel("TP/FP/FN Map", color='black', fontsize=12, fontweight='bold')
+
+                seg_legend = legend_txt
+                if is_ml_seg:
+                    seg_legend = legend_txt + "     ||     Biomarkers: Drusen = gold  |  HRD = cyan  |  PED = magenta  |  RPE = red"
+                fig_seg.text(0.5, 0.02, seg_legend, color='black', fontsize=10, ha='center', style='italic')
+                plt.tight_layout(rect=[0.05, 0.05, 0.95, 0.93])
+                try:
+                    filepath_seg = os.path.join(pub_dir, f"subject_{eye_id}_seg{sfx}_epoch_{epoch}.png")
+                    plt.savefig(filepath_seg, dpi=150, bbox_inches='tight', facecolor='white')
+                    if tb_writer is not None:
+                        fig_seg.canvas.draw()
+                        rgba = fig_seg.canvas.buffer_rgba()
+                        img_arr = np.asarray(rgba)[..., :3]
+                        tb_writer.add_image(f"{split}/publication_figures/{eye_id}/seg{sfx}", img_arr, global_step=epoch, dataformats='HWC')
+                finally:
+                    plt.close(fig_seg)
             
         print(f"Reconstruction and segmentation timeline figures generated for {split} split in reconstructions/publication_figures/")
 
@@ -1771,58 +1837,70 @@ class ModelBuilder:
 
         # 1. Optimise latents on non-held-out visits
         orig_loader = self.dataloaders[split]
-        self.dataloaders[split] = self.create_subset_dataloader(split, opt_idcs)
+        clean_tb = is_clean_tb_mode(self.args)
+        tb_verbose = None if clean_tb else tb_writer
 
-        sub_writer = None
-        if tb_writer is not None:
-            from torch.utils.tensorboard import SummaryWriter
-            sub_log_dir = os.path.join(self.args['output_dir'], 'tb_logs', f'{split}_inner_ep{epoch_train}')
-            sub_writer = SummaryWriter(log_dir=sub_log_dir)
-
-        # Early stopping on the optimisation-visit DICE
-        # The segmentation DICE on the optimisation visits peaks and then degrades as the latents
-        # overfit the image intensities -- most sharply under seg_loss_val: false, where the seg
-        # head gets no gradient here at all. We monitor that DICE every inner epoch and keep the
-        # latents from the best inner epoch, restoring them before the final evaluation.
         es_cfg = self.args['optimizer'].get('val_early_stopping', {}) or {}
         es_active = es_cfg.get('activate', False)
-        es_patience = es_cfg.get('patience', 50)
-        es_min_delta = es_cfg.get('min_delta', 0.0)
-        best_dice = -float('inf')
-        best_epoch = -1
-        best_latents = None
-        epochs_no_improve = 0
+        use_per_eye_tto = bool(es_cfg.get('per_eye', True))
 
         last_val_loss_components = None
-        epoch_val = -1
-        for epoch_val in range(0 if _loaded_frozen else self.args['epochs']['val']):
-            _, loss_components = self.train_epoch(split=split, epoch=epoch_val, epoch_train=epoch_train, sub_writer=sub_writer)
-            self._update_scheduler(split=split)
-            opt_dice = self._log_inner_val_convergence(epoch_train, epoch_val, picked_val_subs, opt_idcs, eval_idcs, grid_coords, grid_shape, split=split, tag_suffix=tag_suffix)
-            last_val_loss_components = loss_components
+        if not _loaded_frozen and self.args['epochs']['val'] > 0 and len(opt_idcs) > 0 and use_per_eye_tto:
+            last_val_loss_components = self._run_per_eye_dynamic_tto(
+                split=split, opt_idcs=opt_idcs, epoch_train=epoch_train,
+                tag_suffix=tag_suffix, es_cfg=es_cfg, eval_idcs=eval_idcs,
+            )
+        else:
+            self.dataloaders[split] = self.create_subset_dataloader(split, opt_idcs)
+            sub_writer = None
+            if tb_verbose is not None:
+                from torch.utils.tensorboard import SummaryWriter
+                sub_log_dir = os.path.join(self.args['output_dir'], 'tb_logs', f'{split}_inner_ep{epoch_train}')
+                sub_writer = SummaryWriter(log_dir=sub_log_dir)
 
-            # Track the best (pre-overfit) latents and stop once the DICE has stalled.
-            if es_active and opt_dice is not None:
-                if opt_dice > best_dice + es_min_delta:
-                    best_dice = opt_dice
-                    best_epoch = epoch_val
-                    best_latents = self.latents[split].detach().clone()
-                    epochs_no_improve = 0
-                else:
-                    epochs_no_improve += 1
-                    if epochs_no_improve >= es_patience:
-                        print(f"[{split} {tag_suffix}] Early stopping at inner epoch {epoch_val}: opt DICE "
-                              f"has not improved for {es_patience} epochs (best {best_dice:.4f} @ epoch {best_epoch}).")
-                        break
+            es_patience = es_cfg.get('patience', 50)
+            es_min_delta = es_cfg.get('min_delta', 0.0)
+            best_dice = -float('inf')
+            best_epoch = -1
+            best_latents = None
+            epochs_no_improve = 0
 
-        # Restore the latents from the best inner epoch (skip if the last epoch was already best).
-        if es_active and best_latents is not None and best_epoch != epoch_val:
-            self.latents[split].data.copy_(best_latents)
-            print(f"[{split} {tag_suffix}] Restored {split} latents from inner epoch {best_epoch} "
-                  f"(opt DICE {best_dice:.4f}).")
-        if tb_writer is not None and es_active and best_epoch >= 0:
-            tb_writer.add_scalar(f"{split}_inner_opt/{tag_suffix}/best_epoch", best_epoch, epoch_train)
-            tb_writer.add_scalar(f"{split}_inner_opt/{tag_suffix}/best_dice", best_dice, epoch_train)
+            epoch_val = -1
+            for epoch_val in range(0 if _loaded_frozen else self.args['epochs']['val']):
+                _, loss_components = self.train_epoch(split=split, epoch=epoch_val, epoch_train=epoch_train, sub_writer=sub_writer)
+                self._update_scheduler(split=split)
+                opt_dice = (self._log_inner_val_convergence(
+                    epoch_train, epoch_val, picked_val_subs, opt_idcs, eval_idcs,
+                    grid_coords, grid_shape, split=split, tag_suffix=tag_suffix)
+                    if (es_active or tb_verbose is not None) else None)
+                last_val_loss_components = loss_components
+
+                if es_active and opt_dice is not None:
+                    if opt_dice > best_dice + es_min_delta:
+                        best_dice = opt_dice
+                        best_epoch = epoch_val
+                        best_latents = self.latents[split].detach().clone()
+                        epochs_no_improve = 0
+                    else:
+                        epochs_no_improve += 1
+                        if epochs_no_improve >= es_patience:
+                            print(f"[{split} {tag_suffix}] Early stopping at inner epoch {epoch_val}: opt DICE "
+                                  f"has not improved for {es_patience} epochs (best {best_dice:.4f} @ epoch {best_epoch}).")
+                            break
+
+            if es_active and best_latents is not None and best_epoch != epoch_val:
+                self.latents[split].data.copy_(best_latents)
+                print(f"[{split} {tag_suffix}] Restored {split} latents from inner epoch {best_epoch} "
+                      f"(opt DICE {best_dice:.4f}).")
+            if tb_verbose is not None and es_active and best_epoch >= 0:
+                tb_verbose.add_scalar(f"{split}_inner_opt/{tag_suffix}/best_epoch", best_epoch, epoch_train)
+                tb_verbose.add_scalar(f"{split}_inner_opt/{tag_suffix}/best_dice", best_dice, epoch_train)
+            if best_epoch >= 0:
+                self._last_tto_stop_list = [int(best_epoch)]
+            if last_val_loss_components and 'total' in last_val_loss_components:
+                self._last_val_opt_loss = float(last_val_loss_components['total'])
+            if sub_writer is not None:
+                sub_writer.close()
 
         # Frozen test-time latents: persist THIS round's optimised latents for reproducible re-eval.
         if _lat_mode == 'save' and not _loaded_frozen:
@@ -1832,12 +1910,9 @@ class ModelBuilder:
 
         self.dataloaders[split] = orig_loader
 
-        if sub_writer is not None:
-            sub_writer.close()
-
         # Log final optimisation loss at training epoch step
         if last_val_loss_components is not None:
-            log_loss(last_val_loss_components, epoch_train, split=f'{split}_opt_{tag_suffix}', log=self.args['logging'], tb_writer=tb_writer)
+            log_loss(last_val_loss_components, epoch_train, split=f'{split}_opt_{tag_suffix}', log=self.args['logging'], tb_writer=tb_verbose)
 
         # Clear the reconstruction cache before final evaluation of this round,
         # so that evaluations and novel visit figures use the newly optimised latents.
@@ -1845,22 +1920,21 @@ class ModelBuilder:
 
         # 2. Evaluate on optimisation visits
         metrics_opt, opt_data = self._evaluate_visits(
-            opt_idcs, split, grid_coords, grid_shape, epoch=epoch_train, tb_writer=tb_writer
+            opt_idcs, split, grid_coords, grid_shape, epoch=epoch_train, tb_writer=tb_verbose
         )
         if split in ('val', 'test'):
             if getattr(self, '_eval_sets', None) is None:
                 self._eval_sets = {}
             self._eval_sets[f'{split}_opt'] = opt_data
-        save_figs = self._should_save_figures(epoch_train, split)
-        log_metrics(self.args, metrics_opt, epoch_train, split=f'{split}_opt_{tag_suffix}', tb_writer=tb_writer)
-        if save_figs:
-            self._log_reconstruction_figures(opt_data, split, epoch_train, tb_writer, tensorboard_tag=f'{split}_opt_{tag_suffix}')
+        log_metrics(self.args, metrics_opt, epoch_train, split=f'{split}_opt_{tag_suffix}', tb_writer=tb_verbose)
+        if not clean_tb:
+            self._log_reconstruction_figures(opt_data, split, epoch_train, tb_verbose, tensorboard_tag=f'{split}_opt_{tag_suffix}')
         # 3. Evaluate on held-out visits
         eval_data = None
         eval_dice = None
         if eval_idcs:
             metrics_eval, eval_data = self._evaluate_visits(
-                eval_idcs, split, grid_coords, grid_shape, epoch=epoch_train, tb_writer=tb_writer
+                eval_idcs, split, grid_coords, grid_shape, epoch=epoch_train, tb_writer=tb_verbose
             )
             eval_dice = self._mean_dice(metrics_eval)
             self._last_round_eval_metrics = metrics_eval
@@ -1868,36 +1942,33 @@ class ModelBuilder:
                 if getattr(self, '_eval_sets', None) is None:
                     self._eval_sets = {}
                 self._eval_sets[f'{split}_eval'] = eval_data
-            log_metrics(self.args, metrics_eval, epoch_train, split=f'{split}_eval_{tag_suffix}', tb_writer=tb_writer)
-            if save_figs:
-                self._log_reconstruction_figures(eval_data, split, epoch_train, tb_writer, tensorboard_tag=f'{split}_eval_{tag_suffix}')
+            log_metrics(self.args, metrics_eval, epoch_train, split=f'{split}_eval_{tag_suffix}', tb_writer=tb_verbose)
+            if not clean_tb:
+                self._log_reconstruction_figures(eval_data, split, epoch_train, tb_verbose, tensorboard_tag=f'{split}_eval_{tag_suffix}')
             # Held-out reconstruction loss (generalisation): computed with the optimised,
             # frozen latents, same seg_weight as the opt loss so the curves are comparable.
             eval_loss = self._compute_loss_on_visits(eval_idcs, split=split)
             if eval_loss is not None:
                 log_loss(eval_loss, epoch_train, split=f'{split}_eval_{tag_suffix}',
-                         log=self.args['logging'], tb_writer=tb_writer)
+                         log=self.args['logging'], tb_writer=tb_verbose)
 
-        # Generate and log publication-ready summary figure
-        if save_figs and self.args['dataset'].get('dataset_name') == 'faf_ga':
-            val_data_combined = {}
-            if opt_data:
-                val_data_combined.update(opt_data)
-            if eval_data:
-                for sub_id, data in eval_data.items():
-                    if sub_id not in val_data_combined:
-                        val_data_combined[sub_id] = data
-                    else:
-                        val_data_combined[sub_id]['reconstructions'].update(data['reconstructions'])
-            self.log_publication_reconstruction_figure(
-                epoch_train, split, picked_val_subs, opt_idcs=opt_idcs, eval_idcs=eval_idcs,
-                subject_data=val_data_combined, tag_suffix=tag_suffix
-            )
+        # Always generate and log publication-ready progression timeline (GT + hold-out + interp + extrap + diff/TP-FP-FN)
+        max_figs = int(self.args.get('validation', {}).get('max_figure_subjects', 6))
+        val_data_combined = {}
+        if opt_data:
+            val_data_combined.update(opt_data)
+        if eval_data:
+            for sub_id, data in eval_data.items():
+                if sub_id not in val_data_combined:
+                    val_data_combined[sub_id] = data
+                else:
+                    val_data_combined[sub_id]['reconstructions'].update(data['reconstructions'])
+        self.log_publication_reconstruction_figure(
+            epoch_train, split, picked_val_subs[:max_figs], opt_idcs=opt_idcs, eval_idcs=eval_idcs,
+            subject_data=val_data_combined, tag_suffix=tag_suffix
+        )
 
         return eval_dice
-
-
-
 
 
     def _compute_loss_on_visits(self, visit_idcs, split='val'):
@@ -2015,8 +2086,10 @@ class ModelBuilder:
                 # Per-visit scalars computed ONCE and reused by every figure (single source of truth)
                 modalities = self.args['dataset']['modalities']
                 seg_modality = segmentation_modality(self.args)
-                pred_seg = res_imgs[seg_modality].get('pred') if seg_modality is not None else None
-                gt_seg = res_imgs[seg_modality].get('ref') if seg_modality is not None else None
+                pred_seg = (res_imgs[seg_modality].get('pred_union', res_imgs[seg_modality].get('pred'))
+                            if seg_modality is not None else None)
+                gt_seg = (res_imgs[seg_modality].get('ref_union', res_imgs[seg_modality].get('ref'))
+                          if seg_modality is not None else None)
 
                 # Lesion sizes in mm^2 = (#GA pixels on the sampling grid) * ScaleXSlo * ScaleYSlo * rf.
                 # ScaleXSlo/ScaleYSlo are mm/px at NATIVE resolution. faf_ga_620 samples the native-pitch
@@ -2108,6 +2181,9 @@ class ModelBuilder:
                     },
                     'pred_seg': pred_seg,
                     'gt_seg': gt_seg,
+                    'pred_seg_vis': res_imgs[seg_modality].get('pred') if seg_modality is not None else None,
+                    'gt_seg_vis': res_imgs[seg_modality].get('ref') if seg_modality is not None else None,
+                    'valid_fov': res_imgs[seg_modality].get('valid_fov') if seg_modality is not None else None,
                     'pred_area': pred_area,
                     'gt_area': gt_area,
                     'weeks': float(df_row_dict.get('weeks_from_baseline', 0.0)),
@@ -2278,7 +2354,10 @@ class ModelBuilder:
         seg_modality = segmentation_modality(self.args)
         for mod in modalities:
             is_seg = has_seg and mod == seg_modality
-            if is_seg:
+            if is_seg and is_multilabel_seg(self.args):
+                seg_hwk = pred[..., decoder.sr_dims:decoder.sr_dims + decoder.n_seg_channels].astype(np.float32)
+                pred_data = _multilabel_seg_to_rgb(seg_hwk)
+            elif is_seg:
                 pred_data = pred[..., decoder.sr_dims].astype(np.float32)
             else:
                 pred_data = pred[..., recon_channels[mod]].astype(np.float32)
@@ -2298,7 +2377,7 @@ class ModelBuilder:
         The metrics are always computed (so the early-stopping signal is available even with
         no TensorBoard writer); only the TensorBoard image/scalar logging is gated on a writer.
         """
-        tb_writer = self.args.get('tb_writer', None)
+        tb_writer = None if is_clean_tb_mode(self.args) else self.args.get('tb_writer', None)
 
         # Hold-out position suffix (e.g. '_holdout_V2'): keeps leave-one-out rounds from colliding
         # at the same convergence-image / inner-average-scalar tag. Empty for single-round validation.
@@ -2325,6 +2404,82 @@ class ModelBuilder:
         categories = [('opt', opt_idcs)]
         if tb_writer is not None:
             categories.append(('eval', eval_idcs))
+
+        # Fast exact opt_dice path when tb_writer is None (e.g. clean TensorBoard mode):
+        # avoids running CPU AlexNet LPIPS, SSIM, Hausdorff distance, and re-reading NIfTIs 25x per visit
+        # while computing the exact same DICE float as compute_metrics.
+        seg_mod_fast = segmentation_modality(self.args)
+        if tb_writer is None and seg_mod_fast is not None and self.args['inr_decoder']['out_dim'][-1] > 0:
+            if not hasattr(self, '_inner_gt_seg_cache'):
+                self._inner_gt_seg_cache = {}
+            is_ml = is_multilabel_seg(self.args)
+            sr_dims_fast = len(reconstruction_modalities(self.args))
+            n_seg_ch_fast = int(self.args['inr_decoder']['out_dim'][-1])
+            ml_names_fast = multilabel_names(self.args) if is_ml else None
+            oct_col_fast = oct_fov_column_name(self.args) if is_ml else None
+            _mres_fast = self.args['dataset'].get('metric_resize')
+            sampling_bbox_fast = self.args['dataset'].get('sampling_bbox')
+            lbl_names = self.args['dataset'].get('label_names') or []
+            bg_lbl_fast = lbl_names.index('BG') if 'BG' in lbl_names else 0
+
+            with torch.no_grad():
+                for idx in opt_idcs:
+                    row = split_df.iloc[idx]
+                    sub_id = int(row['sub_id_int'])
+                    row_dict = row.to_dict()
+                    cache_k = (split, int(idx))
+                    if cache_k not in self._inner_gt_seg_cache:
+                        ref_p = self.datasets[split].resolve_path(row_dict, seg_mod_fast)
+                        if is_ml:
+                            oct_p = self.datasets[split].resolve_path(row_dict, oct_col_fast) if oct_col_fast else None
+                            ref_d = load_multilabel_seg_modality(ref_p, args=self.args, oct_fov_path=oct_p)
+                        else:
+                            ref_d = load_2d_modality(ref_p, True, args=self.args)
+                        if sampling_bbox_fast is not None:
+                            h_r, w_r = ref_d.shape[:2]
+                            if len(sampling_bbox_fast) == 2:
+                                wb_x, wb_y = sampling_bbox_fast
+                                x0, y0 = (w_r - wb_x) // 2, (h_r - wb_y) // 2
+                                ref_d = ref_d[y0:y0 + wb_y, x0:x0 + wb_x]
+                            elif len(sampling_bbox_fast) == 4:
+                                x0, y0, x1, y1 = sampling_bbox_fast
+                                ref_d = ref_d[y0:y1 + 1, x0:x1 + 1]
+                        self._inner_gt_seg_cache[cache_k] = ref_d
+                    ref_data = self._inner_gt_seg_cache[cache_k]
+
+                    latent_idx = idx if self.args['dataset'].get('independent_visits', False) else sub_id
+                    volume_inf = self._reconstruct_visit(
+                        row_dict, latent_idx, grid_coords, grid_shape, split=split
+                    )
+                    pred_np = typecheck_img(volume_inf)
+                    pred_data = (pred_np[..., sr_dims_fast:sr_dims_fast + n_seg_ch_fast].astype(np.float32)
+                                 if is_ml else pred_np[..., sr_dims_fast].astype(np.float32))
+                    ref_cmp = ref_data
+                    if ref_cmp.shape[:2] != pred_data.shape[:2]:
+                        H_r, W_r = ref_cmp.shape[:2]
+                        H_p, W_p = pred_data.shape[:2]
+                        hs, ws = max(0, (H_r - H_p) // 2), max(0, (W_r - W_p) // 2)
+                        ref_cmp = ref_cmp[hs:hs + H_p, ws:ws + W_p]
+                    if _mres_fast is not None:
+                        _tgt = (int(_mres_fast[0]), int(_mres_fast[1]))
+                        if is_ml:
+                            pred_m = (pred_data if pred_data.shape[:2] == _tgt
+                                      else np.stack([_resize_2d(pred_data[..., c], _tgt, seg=True)
+                                                     for c in range(pred_data.shape[-1])], axis=-1))
+                            ref_m = (ref_cmp if ref_cmp.shape[:2] == _tgt
+                                     else np.stack([_resize_2d(ref_cmp[..., c], _tgt, seg=True)
+                                                    for c in range(ref_cmp.shape[-1])], axis=-1))
+                        else:
+                            pred_m = pred_data if pred_data.shape == _tgt else _resize_2d(pred_data, _tgt, seg=True)
+                            ref_m = ref_cmp if ref_cmp.shape == _tgt else _resize_2d(ref_cmp, _tgt, seg=True)
+                    else:
+                        pred_m, ref_m = pred_data, ref_cmp
+                    if is_ml:
+                        d_val = compute_multilabel_seg_metrics(pred_m, ref_m, ml_names_fast, skip_hd=True)['DICE']
+                    else:
+                        d_val = float(compute_dice(pred_m, ref_m, bg_lbl_fast))
+                    opt_dice_vals.append(d_val)
+            return float(np.mean(opt_dice_vals)) if opt_dice_vals else None
 
         with torch.no_grad():
             # Run inference on the relevant validation indices to compute average metrics
@@ -2695,9 +2850,17 @@ class ModelBuilder:
 
     def load_checkpoint(self, chkp_path=None, epoch=None):
         """Load a checkpoint. `chkp_path` is either the .pth file itself or a run directory, in which
-        case checkpoint_epoch_{epoch}.pth inside it is loaded."""
+        case checkpoint_epoch_{epoch}.pth (falling back to checkpoint_best.pth / checkpoint_last.pth)
+        inside it is loaded."""
         if not os.path.isfile(chkp_path):
-            chkp_path = os.path.join(chkp_path, f'checkpoint_epoch_{epoch}.pth')
+            cand = os.path.join(chkp_path, f'checkpoint_epoch_{epoch}.pth')
+            if not os.path.exists(cand):
+                for alt in ('checkpoint_best.pth', 'checkpoint_best_loss.pth', 'checkpoint_last.pth'):
+                    alt_p = os.path.join(chkp_path, alt)
+                    if os.path.exists(alt_p):
+                        cand = alt_p
+                        break
+            chkp_path = cand
         if not os.path.exists(chkp_path):
             raise FileNotFoundError(f'State file {chkp_path} not found!')
         chkp = torch.load(chkp_path, weights_only=False)
@@ -2706,10 +2869,14 @@ class ModelBuilder:
         self._init_inr(chkp['inr_decoder'], split='train')
         # self._init_transformations(chkp['transformations'])
         self._init_latents(chkp['latents'])
-
         print(f'Loaded state from {chkp_path}')
 
     def _init_training(self):
+        """
+        Initialises state dicts (datasets, dataloaders, inr_decoder, latents, optimisers, grad_scalers, schedulers),
+        either loads from load_model.path or initialises fresh 'train' data/decoder/latents, builds 'train' optimiser,
+        and initialises 'val' dataloader (reusing train.df if overfit:true).
+        """
         self.datasets, self.dataloaders = {}, {}
         self.inr_decoder, self.latents, self.transformations = {}, {}, {}
         self.optimizers, self.grad_scalers = {}, {}
@@ -2744,21 +2911,26 @@ class ModelBuilder:
         elif init_mode == 'population_mean':
             self._init_val_latents_from_population_mean(split=split)
 
-        # Snapshot the initialisation as the anchor for the TTA latent regulariser:
-        # random -> pull towards 0 (anchor None); population_mean / nearest_train -> pull towards
-        # that prior (the just-initialised latent values).
+        # Saving the reference point used by the val_latent_reg L2 penalty in train_batch.
+        # For 'random' init it stores None (regularising latents toward 0); for 'nearest_train' or
+        # 'population_mean' it clones the initial prior tensor so latents stay anchored near that learned prior
+        # instead of being pulled back to zero.
+
         if init_mode == 'random':
             self._latent_anchor[split] = None
         else:
             self._latent_anchor[split] = self.latents[split].detach().clone()
 
         # self._init_transformations(split=split)
+        # Build the latent-only optimiser by creating an AdamW optimiser over self.latents[split] alone.
         self._init_optimizer(split=split)
         # Temporarily remove tb_writer (contains unpicklable thread locks) before deepcopy
         tb_writer = self.args.pop('tb_writer', None)
         self.inr_decoder[split] = copy.deepcopy(self.inr_decoder['train'])
         if tb_writer is not None:
             self.args['tb_writer'] = tb_writer
+        # Switches the copied decoder to .eval() and disables parameter gradients, so the shared SIREN weights
+        # cannot change while gradients still backpropagate through the network to update self.latents[split]
         self.inr_decoder[split].eval()
         # Freeze INR decoder weights, only latents should be optimised at test time.
         for p in self.inr_decoder[split].parameters():
@@ -2809,6 +2981,7 @@ class ModelBuilder:
             self.inr_decoder[split].load_state_dict(state_dict)
 
     def _init_transformations(self, tfs=None, split='train'):
+        "Allocates per-subject affine parameters (N_subjects, tf_dim). Unused  when tf_dim==0 (default)."
         n_subjects = self.datasets[split].n_unique_subjects  # one transformation per patient-eye
         shape = (n_subjects, max(self.args['inr_decoder']['tf_dim'],
                                  0))
@@ -2817,6 +2990,10 @@ class ModelBuilder:
                                                                'tf_dim'] > 0 else tfs  # if tf_dim=0, set trafos to 0 and fix
 
     def _init_latents(self, lats=None, split='train'):
+        """
+        Allocates nn.Parameter of shape (n_unique_subjects, C, H_lat, W_lat) initialised from N(0, 0.01^2) (or
+        loaded tensor lats).
+        """
         n_subjects = self.datasets[split].n_unique_subjects
         shape = (n_subjects, *self.args['inr_decoder']['latent_dim'])  # (N, C, X_1, X_2)
         lats = torch.normal(0, 0.01, size=shape).to(self.device) if lats is None else lats.to(self.device)
@@ -2871,196 +3048,26 @@ class ModelBuilder:
         self.latents[split].data.copy_(mean_latent.expand_as(self.latents[split].data))
         print(f"[{split}_latent_init] Initialised {split} latents from training population mean.")
 
-    def run_time_sensitivity_probe(self, epoch_train):
-        """
-        Time sensitivity probe after training epochs: pass coords at t=-1 vs t=1
-        to INR decoder with a fixed spatial latent, compute mean absolute difference
-        in predictions, log to TB. Tells us if network is actually using time.
-        """
-        tb_writer = self.args.get('tb_writer', None)
-        if tb_writer is None:
-            return
-        
-        if self.latents['train'] is None or self.latents['train'].shape[0] == 0:
-            return
-        
-        # Generate world grid coords
-        grid_coords, grid_shape = generate_world_grid(self.args, device=self.device)
-        
-        # Pick the latent of the first subject
-        latent_vec = self.latents['train'][0:1].detach()  # (1, C, H, W)
-        
-        # Condition vector of the first subject (or zeros if none)
-        cond_dims = self.args['inr_decoder'].get('cond_dims', 0)
-        condition_vec = torch.zeros((1, cond_dims), device=self.device)
-        
-        # Run inference at t = -1.0
-        t_minus = torch.tensor([[-1.0]], device=self.device)
-        self.inr_decoder['train'].eval()
-        with torch.no_grad():
-            rec_minus = self.inr_decoder['train'].inference(
-                grid_coords, latent_vec, condition_vec, grid_shape, time_val=t_minus
-            )
-            # Run inference at t = 1.0
-            t_plus = torch.tensor([[1.0]], device=self.device)
-            rec_plus = self.inr_decoder['train'].inference(
-                grid_coords, latent_vec, condition_vec, grid_shape, time_val=t_plus
-            )
-        
-        # Compute mean absolute difference in intensity predictions
-        sr_dims = sum(self.args['inr_decoder']['out_dim'][:-1])
-        diff = torch.abs(rec_plus[..., :sr_dims] - rec_minus[..., :sr_dims])
-        mean_diff = diff.mean().item()
-        
-        # Log to TensorBoard
-        tb_writer.add_scalar("diagnostics/time_sensitivity_mean_diff", mean_diff, epoch_train)
-        
-        # Track segmentation sensitivity if applicable
-        n_seg_channels = self.args['inr_decoder']['out_dim'][-1]
-        if n_seg_channels > 0:
-            seg_minus = rec_minus[..., sr_dims]
-            seg_plus = rec_plus[..., sr_dims]
-            seg_changed_fraction = (seg_minus != seg_plus).float().mean().item()
-            tb_writer.add_scalar("diagnostics/time_sensitivity_seg_changed_fraction", seg_changed_fraction, epoch_train)
-        
-        # Log the difference map as an image if it's 2D
-        if len(grid_shape) == 2:
-            diff_img = diff[..., 0].cpu().numpy()
-            max_val = diff_img.max()
-            if max_val > 0:
-                diff_img_norm = diff_img / max_val
-            else:
-                diff_img_norm = diff_img
-            tb_writer.add_image("diagnostics/time_sensitivity_diff_map", diff_img_norm, epoch_train, dataformats='HW')
-        
-        print(f"[time_sensitivity_probe] Epoch {epoch_train}: mean absolute difference = {mean_diff:.6f}")
-
-    def run_condition_sensitivity_probe(self, epoch_train, n_steps=9, split='train'):
-        """Diagnose whether the temporal CONDITIONING variable actually drives the outputs.
-
-        With time_as_input=false, the temporal condition (e.g. weeks_from_baseline) enters ONLY
-        through the conditioning pathway (cond_encoding -> FiLM modulation). This probe fixes a
-        single subject's (fitted) latent and sweeps the temporal condition across, and slightly
-        beyond, its training range, measuring how much the predicted FAF and the predicted GA
-        area change with time. A flat response means the model is ignoring time; a smooth,
-        monotone GA-area trajectory is what we want for interpolation/extrapolation.
-
-        Unlike run_time_sensitivity_probe (which varies the time *input* coordinate and is a no-op
-        when time_as_input=false), this varies the actual conditioning variable used by the model.
-        """
-        tb_writer = self.args.get('tb_writer', None)
-        if tb_writer is None:
-            return
-
-        temporal_key = self._temporal_key
-        # Which conditions enter the conditioning path, in the same order as load_conditions builds them.
-        enabled = [k for k, v in self.args['dataset'].get('conditions', {}).items() if v]
-        if self.time_as_input and temporal_key in enabled:
-            enabled.remove(temporal_key)
-        if temporal_key not in enabled:
-            print(f"[condition_probe] Temporal key '{temporal_key}' is not in the conditioning path "
-                  f"(time_as_input={self.time_as_input}); skipping.")
-            return
-        t_idx = enabled.index(temporal_key)
-        cond_dims = len(enabled)
-
-        # Pick the first subject and use its trained latent.
-        sub_ids = self._real_eye_subs(self.datasets[split].df)
-        if not sub_ids:
-            return
-        sub_id = int(sub_ids[0])
-        latent_vec = self.latents[split][sub_id:sub_id + 1].detach()
-
-        # Normalisation: load_conditions maps weeks -> ((w - min)/(max - min)*2 - 1) * cond_scale.
-        constraints = self.args['dataset'].get('constraints', {}).get(temporal_key, {})
-        c_min = constraints.get('min', 0.0)
-        c_max = constraints.get('max', 1.0)
-        cond_scale = self.args.get('model_gen', {}).get('cond_scale', 1.0)
-
-        # Sweep slightly beyond [-1, 1] to also probe extrapolation (future visits).
-        norm_grid = np.linspace(-1.0, 1.3, n_steps)
-        weeks_grid = ((norm_grid + 1.0) / 2.0) * (c_max - c_min) + c_min
-
-        grid_coords, grid_shape = generate_world_grid(self.args, device=self.device)
-        n_seg_channels = self.args['inr_decoder']['out_dim'][-1]
-        has_seg = n_seg_channels > 0
-        ga_label = None
-        if has_seg:
-            label_names = self.args['dataset'].get('label_names', [])
-            ga_aliases = ('GeographicAtrophy', 'GA')
-            ga_label = next((label_names.index(a) for a in ga_aliases if a in label_names),
-                            n_seg_channels - 1)
-
-        self.inr_decoder[split].eval()
-        faf_maps, ga_areas = [], []
-        sr_dims = sum(self.args['inr_decoder']['out_dim'][:-1])
-        with torch.no_grad():
-            for c_norm in norm_grid:
-                condition_vec = torch.zeros((1, cond_dims), device=self.device)
-                condition_vec[0, t_idx] = float(c_norm) * cond_scale
-                out = self.inr_decoder[split].inference(
-                    grid_coords, latent_vec, condition_vec, grid_shape, time_val=None
-                )
-                faf = out[..., :sr_dims].detach().float().cpu().numpy()
-                faf_maps.append(faf)
-                if has_seg:
-                    seg_hard = out[..., sr_dims].detach().float().cpu().numpy()
-                    ga_areas.append(float((seg_hard == ga_label).sum()))
-
-        # FAF sensitivity: mean |ΔFAF| between consecutive time points (per pixel, per step).
-        faf_diffs = [np.mean(np.abs(faf_maps[i + 1] - faf_maps[i])) for i in range(len(faf_maps) - 1)]
-        faf_sensitivity = float(np.mean(faf_diffs)) if faf_diffs else 0.0
-        tb_writer.add_scalar("condition_probe/faf_mean_abs_diff_per_step", faf_sensitivity, epoch_train)
-        if not has_seg:
-            print(f"[condition_probe] Epoch {epoch_train}: FAF sensitivity/step = {faf_sensitivity:.6f}")
-            return
-        ga_min, ga_max = (min(ga_areas), max(ga_areas)) if ga_areas else (0.0, 0.0)
-        tb_writer.add_scalar("condition_probe/ga_area_range_px", ga_max - ga_min, epoch_train)
-        tb_writer.add_scalar("condition_probe/ga_area_min_px", ga_min, epoch_train)
-        tb_writer.add_scalar("condition_probe/ga_area_max_px", ga_max, epoch_train)
-
-        # Log the GA-area-vs-time trajectory as a figure (the key readout for growth modelling).
-        try:
-            fig, ax = plt.subplots(figsize=(5, 3.5))
-            ax.plot(weeks_grid, ga_areas, marker='o')
-            ax.axvspan(c_min, c_max, alpha=0.1, color='green', label='training range')
-            ax.set_xlabel(f"{temporal_key}"); ax.set_ylabel("predicted GA area (grid px)")
-            ax.set_title(f"Condition sweep (subject {sub_id}, epoch {epoch_train})")
-            ax.legend(loc='best', fontsize=8)
-            fig.tight_layout()
-            tb_writer.add_image("condition_probe/ga_area_vs_time", fig_to_numpy(fig), epoch_train, dataformats='HWC')
-            plt.close(fig)
-        except Exception as e:
-            print(f"[condition_probe] Figure logging failed: {e}")
-
-        print(f"[condition_probe] Epoch {epoch_train}: FAF sensitivity/step = {faf_sensitivity:.6f}, "
-              f"GA area {ga_min:.0f}->{ga_max:.0f}px over {temporal_key} "
-              f"[{weeks_grid[0]:.1f}, {weeks_grid[-1]:.1f}] (train range [{c_min}, {c_max}]).")
-
     def re_init_latents(self, split='train'):
+        """
+        Re-draws latents[split] from N(0, 0.01^2) and zeroes optimiser grads (only used if
+        optimizer.re_init_latents: true).
+        """
         self.latents[split].data.normal_(0, 0.01)
         # self.transformations[split].data.zero_()
         self.optimizers[split].zero_grad()
 
     def _init_optimizer(self, split='train'):
-
         params = [{'name': f'latents_{split}',
-                   'params': self.latents[split],
-                   'lr': self.args['optimizer']['lr_latent'],
-                   'weight_decay': self.args['optimizer']['latent_weight_decay']}]
-
-        # if self.args['inr_decoder']['tf_dim'] > 0:
-        #    params.append({'name': f'transformations_{split}',
-        #                   'params': self.transformations[split],
-        #                   'lr': self.args['optimiser']['lr_tf'],
-        #                   'weight_decay': self.args['optimiser']['tf_weight_decay']})
+                       'params': self.latents[split],
+                       'lr': self.args['optimizer']['lr_latent'],
+                       'weight_decay': self.args['optimizer']['latent_weight_decay']}]
         if split == 'train':
-            # Collect parameters. Note: inr_decoder.parameters() already includes
-            # sr_net, modulator, and hashgrid (if active).
             params.append({'name': f'inr_decoder',
                            'params': self.inr_decoder[split].parameters(),
                            'lr': self.args['optimizer']['lr_inr'],
                            'weight_decay': self.args['optimizer']['inr_weight_decay']})
+        # if split == 'val':
         #    params.append({'name': f'conditions_val',
         #                   'params': self.conditions_val,
         #                   'lr': self.args['optimiser']['lr_latent'],
@@ -3080,12 +3087,6 @@ class ModelBuilder:
             self.schedulers[split].step()
 
     def _seed(self):
-        random.seed(self.args['seed'])
-        np.random.seed(self.args['seed'])
         torch.manual_seed(self.args['seed'])
         torch.cuda.manual_seed(self.args['seed'])
-        torch.cuda.manual_seed_all(self.args['seed'])
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = False
-
-
+        np.random.seed(self.args['seed'])

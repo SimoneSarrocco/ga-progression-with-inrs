@@ -12,7 +12,11 @@ import matplotlib.pyplot as plt
 from skimage.metrics import peak_signal_noise_ratio as psnr_metric
 from skimage.metrics import structural_similarity as ssim_metric
 from skimage.metrics import hausdorff_distance
-from data_loading.image_io import load_grayscale_image
+from data_loading.image_io import (
+    load_grayscale_image,
+    load_enface_oct_fov_mask,
+    load_multichannel_biomarker_mask,
+)
 
 # ---- LPIPS perceptual metric (lazy, optional) -------------------------------------------------
 # LPIPS is a learned perceptual distance (lower = more similar) -- complements PSNR/SSIM, which the
@@ -117,7 +121,38 @@ def modality_metric_prefix(key):
     return ''.join(c if c.isalnum() else '_' for c in stem).strip('_').upper()
 
 
+def is_multilabel_seg(args) -> bool:
+    return bool((args or {}).get('dataset', {}).get('multilabel_seg', False))
+
+
+def biomarker_channel_indices(args):
+    ds = (args or {}).get('dataset', {})
+    return [int(c) for c in ds.get('biomarker_channels', [0, 4, 8, 9])]
+
+
+def multilabel_names(args):
+    ds = (args or {}).get('dataset', {})
+    names = ds.get('label_names')
+    if names:
+        return [str(x) for x in names]
+    n_ch = int(((args or {}).get('inr_decoder', {}).get('out_dim') or [0])[-1])
+    return [f'BIO{i}' for i in range(n_ch)]
+
+
+def oct_fov_column_name(args):
+    ds = (args or {}).get('dataset', {})
+    col = ds.get('oct_fov_column')
+    return str(col) if col else None
+
+
 def validate_modality_config(args):
+    """
+    Verifies that the dataset's modality settings and the INR decoder's output dimensions match.
+    Specifically, it checks that dataset.modalities are unique/non-empty, every modality
+    has a valid 'reconstruction' or 'segmentation' role, sum(out_dim[:-1]) equals the number of
+    reconstruction modalities, out_dim[-1]>0 if a segmentation modality exists, and primary_reconstruction_modalities
+    are valid subsets of the reconstruction modalities.
+    """
     dataset = args.get('dataset', {})
     modalities = dataset.get('modalities', [])
     if not modalities or len(set(modalities)) != len(modalities):
@@ -141,6 +176,14 @@ def validate_modality_config(args):
         raise ValueError("A segmentation output is configured without a segmentation modality role")
     if out_dim[-1] == 0 and seg is not None:
         raise ValueError("A segmentation modality role is configured without segmentation outputs")
+    if out_dim[-1] > 0 and is_multilabel_seg(args):
+        ch_idx = biomarker_channel_indices(args)
+        names = multilabel_names(args)
+        if out_dim[-1] != len(ch_idx) or out_dim[-1] != len(names):
+            raise ValueError(
+                f"multilabel_seg requires out_dim[-1] ({out_dim[-1]}) == "
+                f"len(biomarker_channels) ({len(ch_idx)}) == len(label_names) ({len(names)})"
+            )
     primary = primary_reconstruction_modality(args)
     if primary not in recon:
         raise ValueError(f"primary_reconstruction_modality {primary!r} is not in {recon}")
@@ -159,6 +202,7 @@ class Criterion(nn.Module):
         self.sr_dims = sum(args['inr_decoder']['out_dim'][:-1])
         self.n_seg_channels = args['inr_decoder']['out_dim'][-1]
         self.has_seg = self.n_seg_channels > 0
+        self.multilabel_seg = is_multilabel_seg(args) and self.has_seg
         validate_modality_config(args)
         self.reconstruction_channels = reconstruction_channel_map(args)
         modalities = args['dataset']['modalities']
@@ -188,7 +232,12 @@ class Criterion(nn.Module):
         self.soft_seg = (args['dataset'].get('mask_grader_mode') == 'soft') and (self.n_seg_channels == 2)
 
         self.criterion_sr = nn.MSELoss() if args['optimizer']['loss_metric'] == 'mse' else nn.L1Loss()
-        if self.has_seg:
+        if self.has_seg and self.multilabel_seg:
+            pos_w = (torch.tensor(args['dataset']['pos_weights'], dtype=torch.float32, device=args['device'])
+                     if args['dataset'].get('pos_weights') is not None else None)
+            self.ce_weights = None
+            self.criterion_seg = nn.BCEWithLogitsLoss(pos_weight=pos_w)
+        elif self.has_seg:
             self.ce_weights = torch.tensor(args['dataset']['class_weights'], dtype=torch.float32, device=args['device']) if args['dataset'].get('class_weights') is not None else None
             self.criterion_seg = nn.CrossEntropyLoss(weight=self.ce_weights)
         else:
@@ -244,6 +293,23 @@ class Criterion(nn.Module):
             return -(target_prob * logp).sum(dim=-1).mean()
         return self.criterion_seg(seg_logits, target[..., self.seg_target_channel].to(torch.int64))
 
+    def _multilabel_soft_dice_loss(self, seg_logits, target_bin):
+        """Macro-averaged binary soft-Dice across K overlapping biomarker channels."""
+        probs = torch.sigmoid(seg_logits)                                          # (N, K)
+        inter = (probs * target_bin).sum(dim=0)                                    # (K,)
+        denom = probs.sum(dim=0) + target_bin.sum(dim=0)                           # (K,)
+        dice = (2.0 * inter + 1.0) / (denom + 1.0)                                 # (K,) Laplace-smoothed
+        return (1.0 - dice).mean()
+
+    def _multilabel_tversky_loss(self, seg_logits, target_bin):
+        """Macro-averaged binary soft-Tversky across K overlapping biomarker channels."""
+        probs = torch.sigmoid(seg_logits)                                          # (N, K)
+        tp = (probs * target_bin).sum(dim=0)                                       # (K,)
+        fp = (probs * (1.0 - target_bin)).sum(dim=0)                               # (K,)
+        fn = ((1.0 - probs) * target_bin).sum(dim=0)                               # (K,)
+        ti = (tp + 1.0) / (tp + self.tversky_alpha * fp + self.tversky_beta * fn + 1.0)
+        return (1.0 - ti).mean()
+
     def _per_eye_or_pooled(self, fn, seg_logits, target_prob, idcs_df=None):
         """Compute region loss (SoftDice / Tversky) per eye and average when a batch mixes >1 eyes,
         so large GA lesions never swamp small GA lesions. Identical to pooled loss for batch_size=1."""
@@ -272,27 +338,51 @@ class Criterion(nn.Module):
                              f"available={list(self.reconstruction_channels)}")
         zero = output.sum() * 0.0
         loss = {'seg': zero, 'sr': zero, 'trafo': zero, 'total': zero}
+        masked_mods = set(self.args.get('optimizer', {}).get('mask_zero_padding_modalities') or [])
         active_losses = []
         for key in active:
             output_channel = self.reconstruction_channels[key]
             target_channel = self.target_channels[key]
-            component = self.criterion_sr(output[..., output_channel], target[..., target_channel])
+            pred_ch = output[..., output_channel]
+            tgt_ch = target[..., target_channel]
+            if key in masked_mods:
+                valid = tgt_ch > 1.0e-6
+                component = self.criterion_sr(pred_ch[valid], tgt_ch[valid]) if valid.any() else zero
+            else:
+                component = self.criterion_sr(pred_ch, tgt_ch)
             loss[f"sr_{modality_metric_prefix(key).lower()}"] = component
             active_losses.append(component)
         loss['sr'] = torch.stack(active_losses).mean()
 
         if seg_weight > 0 and self.has_seg:
             seg_logits = output[..., self.sr_dims:self.sr_dims + self.n_seg_channels]
-            target_prob = self._target_prob(target, seg_logits)
-            seg_loss = self._seg_ce(seg_logits, target, target_prob)
-            if self.tversky_active:
-                # Tversky replaces the Dice term (Dice == Tversky with alpha=beta=0.5).
-                seg_loss = seg_loss + self.tversky_weight * self._per_eye_or_pooled(
-                    self._tversky_loss, seg_logits, target_prob, idcs_df=idcs_df)
-            elif self.seg_dice_weight > 0:
-                seg_loss = seg_loss + self.seg_dice_weight * self._per_eye_or_pooled(
-                    self._soft_dice_loss, seg_logits, target_prob, idcs_df=idcs_df)
-            loss['seg'] = seg_loss
+            if self.multilabel_seg:
+                seg_start = self.seg_target_channel
+                target_seg = target[..., seg_start:seg_start + self.n_seg_channels]
+                valid = target_seg[..., 0] >= 0.0
+                if valid.any():
+                    logits_v = seg_logits[valid]
+                    tgt_v = target_seg[valid].clamp(0.0, 1.0).to(logits_v.dtype)
+                    idcs_v = idcs_df[valid] if idcs_df is not None else None
+                    seg_loss = self.criterion_seg(logits_v, tgt_v)
+                    if self.tversky_active:
+                        seg_loss = seg_loss + self.tversky_weight * self._per_eye_or_pooled(
+                            self._multilabel_tversky_loss, logits_v, tgt_v, idcs_df=idcs_v)
+                    elif self.seg_dice_weight > 0:
+                        seg_loss = seg_loss + self.seg_dice_weight * self._per_eye_or_pooled(
+                            self._multilabel_soft_dice_loss, logits_v, tgt_v, idcs_df=idcs_v)
+                    loss['seg'] = seg_loss
+            else:
+                target_prob = self._target_prob(target, seg_logits)
+                seg_loss = self._seg_ce(seg_logits, target, target_prob)
+                if self.tversky_active:
+                    # Tversky replaces the Dice term (Dice == Tversky with alpha=beta=0.5).
+                    seg_loss = seg_loss + self.tversky_weight * self._per_eye_or_pooled(
+                        self._tversky_loss, seg_logits, target_prob, idcs_df=idcs_df)
+                elif self.seg_dice_weight > 0:
+                    seg_loss = seg_loss + self.seg_dice_weight * self._per_eye_or_pooled(
+                        self._soft_dice_loss, seg_logits, target_prob, idcs_df=idcs_df)
+                loss['seg'] = seg_loss
 
         loss['total'] = sr_weight * loss['sr'] + seg_weight * loss['seg']
         return loss
@@ -509,7 +599,11 @@ def save_subject(args, img, sub_row_df=None, sub_name=None, epoch=0, split='trai
     sr_dims = len(recon_channels)
     for i, mod in enumerate(modalities):
         is_seg = has_seg and mod == seg_modality
-        if is_seg:
+        if is_seg and is_multilabel_seg(args):
+            n_seg_ch = int(args['inr_decoder']['out_dim'][-1])
+            seg_hard = img[..., sr_dims:sr_dims + n_seg_ch]
+            img_mod = (seg_hard > 0.5).any(axis=-1).astype(np.int16)
+        elif is_seg:
             # inference output: [imgs(sr_dims), seg_hard(1), seg_soft(n_classes)]
             n_seg_classes = img.shape[-1] - sr_dims - 1
             if n_seg_classes > 0:
@@ -746,12 +840,18 @@ def compute_metrics(
 
     for i, mod in enumerate(modalities):
         is_seg = has_seg and mod == seg_modality
+        is_ml_seg = is_seg and is_multilabel_seg(args)
         ref_path = df_row_dict[mod]
         mod_imgs = {}
 
-        # Load GT current visit normalised between [0,1]
-        ref_data = load_2d_modality(ref_path, is_seg, patient_stats=patient_stats,
-                                    mod_index=recon_channels.get(mod, 0), args=args)
+        # Load GT current visit normalised between [0,1] (or multi-label (H,W,K) with -1 outside OCT FOV)
+        oct_col = oct_fov_column_name(args)
+        oct_path = df_row_dict.get(oct_col) if oct_col else None
+        if is_ml_seg:
+            ref_data = load_multilabel_seg_modality(ref_path, args=args, oct_fov_path=oct_path)
+        else:
+            ref_data = load_2d_modality(ref_path, is_seg, patient_stats=patient_stats,
+                                        mod_index=recon_channels.get(mod, 0), args=args)
 
         # Crop reference using sampling_bbox if specified
         sampling_bbox = args['dataset'].get('sampling_bbox')
@@ -768,21 +868,25 @@ def compute_metrics(
             ref_data = ref_data[y_min:y_max+1, x_min:x_max+1]
 
         # Inference output is [reconstruction channels, hard segmentation, soft segmentation].
-        if is_seg:
+        if is_ml_seg:
+            sr_dims = len(recon_modalities)
+            n_seg_ch = int(args['inr_decoder']['out_dim'][-1])
+            pred_data = pred[..., sr_dims:sr_dims + n_seg_ch].astype(np.float32)
+        elif is_seg:
             sr_dims = len(recon_modalities)
             pred_data = pred[..., sr_dims].astype(np.float32)
         else:
             pred_data = pred[..., recon_channels[mod]].astype(np.float32)
 
-        # Centre crop reference to match prediction shape if they differ
-        if ref_data.shape != pred_data.shape:
-            H_ref, W_ref = ref_data.shape
-            H_pred, W_pred = pred_data.shape
+        # Centre crop reference to match prediction spatial shape if they differ
+        if ref_data.shape[:2] != pred_data.shape[:2]:
+            H_ref, W_ref = ref_data.shape[:2]
+            H_pred, W_pred = pred_data.shape[:2]
             h_start = max(0, (H_ref - H_pred) // 2)
             w_start = max(0, (W_ref - W_pred) // 2)
             ref_data = ref_data[h_start:h_start + H_pred, w_start:w_start + W_pred]
-            if ref_data.shape != pred_data.shape:
-                H_ref_new, W_ref_new = ref_data.shape
+            if ref_data.shape[:2] != pred_data.shape[:2]:
+                H_ref_new, W_ref_new = ref_data.shape[:2]
                 h_start_pred = max(0, (H_pred - H_ref_new) // 2)
                 w_start_pred = max(0, (W_pred - W_ref_new) // 2)
                 pred_data = pred_data[h_start_pred:h_start_pred + H_ref_new, w_start_pred:w_start_pred + W_ref_new]
@@ -794,26 +898,57 @@ def compute_metrics(
         _mres = args['dataset'].get('metric_resize')
         if _mres is not None:
             _tgt = (int(_mres[0]), int(_mres[1]))
-            pred_m = pred_data if pred_data.shape == _tgt else _resize_2d(pred_data, _tgt, seg=is_seg)
-            ref_m = ref_data if ref_data.shape == _tgt else _resize_2d(ref_data, _tgt, seg=is_seg)
+            if is_ml_seg:
+                pred_m = (pred_data if pred_data.shape[:2] == _tgt
+                          else np.stack([_resize_2d(pred_data[..., c], _tgt, seg=True)
+                                         for c in range(pred_data.shape[-1])], axis=-1))
+                ref_m = (ref_data if ref_data.shape[:2] == _tgt
+                         else np.stack([_resize_2d(ref_data[..., c], _tgt, seg=True)
+                                        for c in range(ref_data.shape[-1])], axis=-1))
+            else:
+                pred_m = pred_data if pred_data.shape == _tgt else _resize_2d(pred_data, _tgt, seg=is_seg)
+                ref_m = ref_data if ref_data.shape == _tgt else _resize_2d(ref_data, _tgt, seg=is_seg)
         else:
             pred_m, ref_m = pred_data, ref_data
 
         # Metrics --> always computed between predicted current visit and corresponding GT current visit
         if not is_seg:
             prefix = modality_metric_prefix(mod)
-            psnr_value = psnr_metric(pred_m, ref_m, data_range=1.0)
-            ssim_value = ssim_metric(pred_m, ref_m, data_range=1.0)
+            masked_mods = set(args.get('optimizer', {}).get('mask_zero_padding_modalities') or [])
+            eval_pred, eval_ref = pred_m, ref_m
+            if mod in masked_mods:
+                valid_fov = eval_ref > 1.0e-6
+                if valid_fov.any() and not valid_fov.all():
+                    eval_pred = np.where(valid_fov, eval_pred, 0.0).astype(np.float32)
+                    mse_fov = float(np.mean(np.square(eval_pred[valid_fov] - eval_ref[valid_fov])))
+                    psnr_value = float(100.0 if mse_fov <= 1.0e-12 else -10.0 * np.log10(mse_fov))
+                else:
+                    psnr_value = psnr_metric(eval_pred, eval_ref, data_range=1.0)
+            else:
+                psnr_value = psnr_metric(eval_pred, eval_ref, data_range=1.0)
+            ssim_value = ssim_metric(eval_pred, eval_ref, data_range=1.0)
             metrics[f'{prefix}_PSNR'].append(psnr_value)
             metrics[f'{prefix}_SSIM'].append(ssim_value)
             if mod == primary_modality:
                 metrics['PSNR'].append(psnr_value)
                 metrics['SSIM'].append(ssim_value)
-            _lp = _lpips_score(pred_m, ref_m)
+            _lp = _lpips_score(eval_pred, eval_ref)
             if _lp is not None:
                 metrics[f'{prefix}_LPIPS'].append(_lp)
                 if mod == primary_modality:
                     metrics['LPIPS'].append(_lp)
+        elif is_ml_seg:
+            ml_names = multilabel_names(args)
+            seg_m = compute_multilabel_seg_metrics(pred_m, ref_m, ml_names)
+            metrics['DICE'].append(seg_m['DICE'])
+            metrics['Precision'].append(seg_m['Precision'])
+            metrics['Recall'].append(seg_m['Recall'])
+            metrics['IoU'].append(seg_m['IoU'])
+            metrics['HD'].append(seg_m['HD'])
+            for lbl, sub_d in seg_m['per_class'].items():
+                lpfx = modality_metric_prefix(lbl)
+                for mk in ('DICE', 'Precision', 'Recall', 'IoU', 'HD'):
+                    metrics[f'{lpfx}_{mk}'] = [sub_d[mk]]
         else:
             seg_m = compute_seg_overlap_metrics(pred_m, ref_m, bg_label)
             metrics['DICE'].append(seg_m['DICE'])
@@ -822,33 +957,47 @@ def compute_metrics(
             metrics['IoU'].append(seg_m['IoU'])
             metrics['HD'].append(seg_m['HD'])                # Hausdorff distance (grid px)
 
+        # Prepare 2D/RGB display & binary union masks so multi-label (H,W,K) never hits matplotlib RGBA bug
+        if is_ml_seg:
+            valid_vis = ref_data[..., 0] >= 0.0
+            pred_vis = _multilabel_seg_to_rgb(pred_data, valid_mask=valid_vis)
+            ref_vis = _multilabel_seg_to_rgb(ref_data, valid_mask=valid_vis)
+            pred_bin = ((pred_data > 0.5).any(axis=-1) & valid_vis).astype(np.float32)
+            ref_bin = ((ref_data > 0.5).any(axis=-1) & valid_vis).astype(np.float32)
+        else:
+            pred_vis, ref_vis = pred_data, ref_data
+            pred_bin, ref_bin = pred_data, ref_data
+
         # File saves
         if args.get('save_imgs', {}).get(split, False):
-            save_img(pred_data, args['output_dir'],
+            save_img(pred_bin if is_ml_seg else pred_data, args['output_dir'],
                      f'{split}/{eye_id}/{mod}_{visit_id}_ep={epoch}.bmp')
-            save_img(ref_data, args['output_dir'],
+            save_img(ref_bin if is_ml_seg else ref_data, args['output_dir'],
                      f'{split}/{eye_id}/{mod}_{visit_id}_ref.bmp')
 
         # Image Collection for Tiling
         if return_images:
-            # mod_imgs['pred'] = _to_tb(pred_data, is_seg)
-            # mod_imgs['ref'] = _to_tb(ref_data, is_seg)
-            mod_imgs['pred'] = pred_data  # predicted current visit
-            mod_imgs['ref'] = ref_data  # GT current visit
+            mod_imgs['pred'] = pred_vis  # predicted current visit
+            mod_imgs['ref'] = ref_vis    # GT current visit
+            if is_ml_seg:
+                mod_imgs['pred_union'] = pred_bin
+                mod_imgs['ref_union'] = ref_bin
+                mod_imgs['valid_fov'] = valid_vis
             if not is_seg:
-                # mod_imgs['diff_intra'] = _signed_diff_map(pred_data, ref_data)
-                mod_imgs['diff_intra'] = _signed_diff_map_gray(pred_data, ref_data)  # difference map between predicted and GT current visit
+                mod_imgs['diff_intra'] = _signed_diff_map_gray(pred_data, ref_data)
             else:
-                mod_imgs['diff_intra'] = _seg_tpfpfn_map(pred_data, ref_data)  # segmentation change map between predicted and GT current visit
+                mod_imgs['diff_intra'] = _seg_tpfpfn_map(pred_bin, ref_bin)
 
         # Individual TensorBoard Logging (skip if tiling)
         if tb_writer is not None and not return_images:
             tb_writer.add_image(
                 f'{split}/{eye_id}/{mod}/{visit_id}_pred',
-                _to_tb(pred_data, is_seg), epoch, dataformats='HW')
+                _to_tb(pred_vis, is_seg), epoch,
+                dataformats='HWC' if pred_vis.ndim == 3 else 'HW')
             tb_writer.add_image(
                 f'{split}/{eye_id}/{mod}/{visit_id}_ref',
-                _to_tb(ref_data, is_seg), epoch, dataformats='HW')
+                _to_tb(ref_vis, is_seg), epoch,
+                dataformats='HWC' if ref_vis.ndim == 3 else 'HW')
 
             if not is_seg:
                 tb_writer.add_image(
@@ -857,7 +1006,7 @@ def compute_metrics(
             else:
                 tb_writer.add_image(
                     f'{split}/{eye_id}/{mod}/{visit_id}_diff_pred_gt_seg',
-                    _seg_tpfpfn_map(pred_data, ref_data), epoch, dataformats='HWC')
+                    _seg_tpfpfn_map(pred_bin, ref_bin), epoch, dataformats='HWC')
 
         # Longitudinal Difference Maps --> comparison between model's current predicted visit and the predicted baseline visit --> to see if the model is learning temporal dynamics or just predicting the same image across different timepoints
         if baseline_volume is not None:
@@ -871,12 +1020,16 @@ def compute_metrics(
                 if tb_writer is not None and not return_images:
                     tb_writer.add_image(f'{split}/{eye_id}/longitudinal_diff/{mod}/{visit_id}', diff_long, epoch, dataformats='HW')
             else:
-                if base_n_seg_classes > 0:
-                    # base_mask = np.argmax(baseline_volume[..., sr_dims + 1:sr_dims + 1 + base_n_seg_classes], axis=-1).astype(np.float32)
-                    base_mask = baseline_volume[..., sr_dims].astype(np.float32)  # predicted baseline segmentation
+                if is_ml_seg:
+                    n_seg_ch = int(args['inr_decoder']['out_dim'][-1])
+                    base_mask = (baseline_volume[..., sr_dims:sr_dims + n_seg_ch] > 0.5).any(axis=-1).astype(np.float32)
+                    change_rgb = _seg_change_map(pred_bin, base_mask)
                 else:
-                    base_mask = (baseline_volume[..., sr_dims] > 0).astype(np.float32)
-                change_rgb = _seg_change_map(pred_data, base_mask)  # segmentation change map between predicted current visit and predicted baseline visit
+                    if base_n_seg_classes > 0:
+                        base_mask = baseline_volume[..., sr_dims].astype(np.float32)
+                    else:
+                        base_mask = (baseline_volume[..., sr_dims] > 0).astype(np.float32)
+                    change_rgb = _seg_change_map(pred_data, base_mask)
                 if return_images: mod_imgs['change_long'] = change_rgb
                 if tb_writer is not None and not return_images:
                     tb_writer.add_image(f'{split}/{eye_id}/longitudinal_change/{mod}/{visit_id}', change_rgb, epoch, dataformats='HWC')
@@ -885,8 +1038,13 @@ def compute_metrics(
         if gt_baseline_row is not None:
             gt_base_path = gt_baseline_row.get(mod, None)
             if gt_base_path is not None:
-                gt_base_data = load_2d_modality(gt_base_path, is_seg, patient_stats=patient_stats,
-                                                mod_index=recon_channels.get(mod, 0), args=args)
+                if is_ml_seg:
+                    base_oct_p = gt_baseline_row.get(oct_col) if oct_col else None
+                    gt_base_raw = load_multilabel_seg_modality(gt_base_path, args=args, oct_fov_path=base_oct_p)
+                    gt_base_data = ((gt_base_raw > 0.5).any(axis=-1) & (gt_base_raw[..., 0] >= 0.0)).astype(np.float32)
+                else:
+                    gt_base_data = load_2d_modality(gt_base_path, is_seg, patient_stats=patient_stats,
+                                                    mod_index=recon_channels.get(mod, 0), args=args)
 
                 # Crop baseline using sampling_bbox if specified
                 if sampling_bbox is not None:
@@ -902,37 +1060,38 @@ def compute_metrics(
                     gt_base_data = gt_base_data[y_min:y_max+1, x_min:x_max+1]
 
                 # Centre crop baseline to match prediction shape if they differ
-                if gt_base_data.shape != pred_data.shape:
-                    H_gt, W_gt = gt_base_data.shape
-                    H_pred, W_pred = pred_data.shape
+                cur_pred_cmp = pred_bin if is_ml_seg else pred_data
+                cur_ref_cmp = ref_bin if is_ml_seg else ref_data
+                if gt_base_data.shape[:2] != cur_pred_cmp.shape[:2]:
+                    H_gt, W_gt = gt_base_data.shape[:2]
+                    H_pred, W_pred = cur_pred_cmp.shape[:2]
                     h_start = max(0, (H_gt - H_pred) // 2)
                     w_start = max(0, (W_gt - W_pred) // 2)
                     gt_base_data = gt_base_data[h_start:h_start + H_pred, w_start:w_start + W_pred]
-                    if gt_base_data.shape != pred_data.shape:
-                        H_gt_new, W_gt_new = gt_base_data.shape
+                    if gt_base_data.shape[:2] != cur_pred_cmp.shape[:2]:
+                        H_gt_new, W_gt_new = gt_base_data.shape[:2]
                         h_start_pred = max(0, (H_pred - H_gt_new) // 2)
                         w_start_pred = max(0, (W_pred - W_gt_new) // 2)
-                        pred_data = pred_data[h_start_pred:h_start_pred + H_gt_new, w_start_pred:w_start_pred + W_gt_new]
-                        # If pred_data was cropped, also crop ref_data to keep them aligned
-                        if ref_data.shape != pred_data.shape:
-                            ref_data = ref_data[h_start_pred:h_start_pred + H_gt_new, w_start_pred:w_start_pred + W_gt_new]
+                        cur_pred_cmp = cur_pred_cmp[h_start_pred:h_start_pred + H_gt_new, w_start_pred:w_start_pred + W_gt_new]
+                        if cur_ref_cmp.shape[:2] != cur_pred_cmp.shape[:2]:
+                            cur_ref_cmp = cur_ref_cmp[h_start_pred:h_start_pred + H_gt_new, w_start_pred:w_start_pred + W_gt_new]
 
                 if not is_seg:
-                    diff_gt_base = _signed_diff_map_gray(pred_data, gt_base_data)  # difference map between predicted current visit and GT baseline visit
-                    diff_gt_gt = _signed_diff_map_gray(ref_data, gt_base_data)  # difference map between GT current visit and GT baseline visit
+                    diff_gt_base = _signed_diff_map_gray(cur_pred_cmp, gt_base_data)
+                    diff_gt_gt = _signed_diff_map_gray(cur_ref_cmp, gt_base_data)
                     if return_images:
-                        mod_imgs['gt_long_diff'] = diff_gt_base  # difference map between predicted current visit and GT baseline visit
-                        mod_imgs['gt_gt_diff'] = diff_gt_gt  # difference map between GT current visit and GT baseline visit
+                        mod_imgs['gt_long_diff'] = diff_gt_base
+                        mod_imgs['gt_gt_diff'] = diff_gt_gt
                     if tb_writer is not None and not return_images:
                         tb_writer.add_image(f'{split}/{eye_id}/gt_longitudinal_diff/{mod}/{visit_id}', diff_gt_base, epoch, dataformats='HW')
                         tb_writer.add_image(f'{split}/{eye_id}/gt_gt_diff/{mod}/{visit_id}', diff_gt_gt, epoch, dataformats='HW')
                 else:
-                    change_gt_base = _seg_change_map(pred_data, gt_base_data)  # segmentation change map between predicted current visit and GT baseline visit
+                    change_gt_base = _seg_change_map(cur_pred_cmp, gt_base_data)
                     if return_images: mod_imgs['gt_long_change'] = change_gt_base
                     if tb_writer is not None and not return_images:
                         tb_writer.add_image(f'{split}/{eye_id}/gt_longitudinal_change/{mod}/{visit_id}', change_gt_base, epoch, dataformats='HWC')
 
-                    gt_gt_change = _seg_change_map(ref_data, gt_base_data)  # segmentation change map between GT current visit and GT baseline visit
+                    gt_gt_change = _seg_change_map(cur_ref_cmp, gt_base_data)
                     if return_images: mod_imgs['gt_gt_change'] = gt_gt_change
                     if tb_writer is not None and not return_images:
                         tb_writer.add_image(f'{split}/{eye_id}/gt_gt_change/{mod}/{visit_id}', gt_gt_change, epoch, dataformats='HWC')
@@ -1101,8 +1260,119 @@ def _match_geometry(data: np.ndarray, is_seg: bool, args: dict) -> np.ndarray:
     return data
 
 
+def _multilabel_seg_to_rgb(mask_hwk: np.ndarray, valid_mask: np.ndarray = None) -> np.ndarray:
+    """Render a multi-label `(H, W, K)` mask into a color-coded `(H, W, 3)` RGB image.
+
+    Palette (first 4 channels): Drusen=gold, HRD=cyan, PED=magenta, RPE=coral-red.
+    Co-occurring biomarkers blend additively so overlapping pixels remain clearly visible.
+    """
+    palette = [
+        (0.95, 0.78, 0.15),  # 0: Drusen (gold)
+        (0.15, 0.88, 0.95),  # 1: HRD (cyan)
+        (0.82, 0.28, 0.92),  # 2: PED (magenta)
+        (0.95, 0.25, 0.20),  # 3: RPE loss (red)
+        (0.25, 0.85, 0.45),
+        (0.35, 0.55, 0.98),
+    ]
+    H, W = mask_hwk.shape[:2]
+    K = mask_hwk.shape[2] if mask_hwk.ndim == 3 else 1
+    rgb = np.zeros((H, W, 3), dtype=np.float32)
+    if valid_mask is not None:
+        rgb[~valid_mask] = 0.08  # faint slate border outside the 3D OCT scan box
+    for c in range(K):
+        m = (mask_hwk[..., c] > 0.5)
+        if valid_mask is not None:
+            m = m & valid_mask
+        if m.any():
+            col = np.asarray(palette[c % len(palette)], dtype=np.float32)
+            rgb[m] = np.clip(rgb[m] + 0.80 * col, 0.0, 1.0)
+    return rgb
+
+
+def load_multilabel_seg_modality(path: str, args: dict = None, oct_fov_path: str = None) -> np.ndarray:
+    """Load `(H, W, K)` multi-label biomarker mask on the configured target grid.
+
+    Pixels outside the registered 3D OCT scan footprint (`enface_oct <= 1e-6`) are marked `-1.0`
+    across all K channels so both training (`Criterion`) and evaluation (`compute_metrics`) ignore
+    the unacquired superior/inferior SLO strips.
+    """
+    ch_indices = biomarker_channel_indices(args)
+    raw = load_multichannel_biomarker_mask(path, channel_indices=ch_indices)  # (H0, W0, K) in {0, 1}
+    if args is not None:
+        slices = [_match_geometry(raw[..., c], is_seg=True, args=args) for c in range(raw.shape[-1])]
+        data = np.stack([(s > 0.5).astype(np.float32) for s in slices], axis=-1)
+    else:
+        data = (raw > 0.5).astype(np.float32)
+
+    # Resolve sibling enface OCT FOV mask if oct_fov_column is enabled
+    if oct_fov_path is None and args is not None and oct_fov_column_name(args):
+        bn = os.path.basename(path)
+        if bn.startswith('registered_biomarkers_'):
+            cand = os.path.join(os.path.dirname(path), bn.replace('registered_biomarkers_', 'registered_enface_oct_', 1))
+            if os.path.isfile(cand):
+                oct_fov_path = cand
+
+    if oct_fov_path is not None and os.path.isfile(str(oct_fov_path)):
+        fov = load_enface_oct_fov_mask(oct_fov_path)
+        if args is not None:
+            fov = _match_geometry(fov, is_seg=True, args=args)
+        if fov.shape == data.shape[:2]:
+            data[fov <= 0.5, :] = -1.0
+
+    if args is not None and args.get('dataset', {}).get('canonicalize_laterality', False):
+        pu = path.upper()
+        base = os.path.basename(pu)
+        stem = base[:-7] if base.endswith('.NII.GZ') else os.path.splitext(base)[0]
+        if '/OS/' in pu or '_OS_' in base or stem.endswith('_OS'):
+            data = data[:, ::-1, :].copy()
+    return data.astype(np.float32)
+
+
+def compute_multilabel_seg_metrics(pred_hwk: np.ndarray, ref_hwk: np.ndarray, label_names: list,
+                                   skip_hd: bool = False) -> dict:
+    """Compute per-biomarker and macro-averaged overlap metrics strictly within the valid OCT FOV."""
+    if pred_hwk.shape != ref_hwk.shape:
+        raise ValueError(f"Shape mismatch in multi-label metrics: pred={pred_hwk.shape} vs ref={ref_hwk.shape}")
+    valid = ref_hwk[..., 0] >= 0.0
+    K = pred_hwk.shape[-1]
+    diag = float(np.sqrt(sum(float(d) ** 2 for d in pred_hwk.shape[:2])))
+    per_class = {}
+    dice_s, prec_s, rec_s, iou_s, hd_s = [], [], [], [], []
+    for c in range(K):
+        name = label_names[c] if c < len(label_names) else f'BIO{c}'
+        pm = (pred_hwk[..., c] > 0.5) & valid
+        rm = (ref_hwk[..., c] > 0.5) & valid
+        tp = np.count_nonzero(pm & rm)
+        fp = np.count_nonzero(pm & (~rm) & valid)
+        fn = np.count_nonzero((~pm) & rm & valid)
+        d_val = 1.0 if (2 * tp + fp + fn) == 0 else float((2.0 * tp) / (2 * tp + fp + fn))
+        p_val = 1.0 if (tp + fp) == 0 else float(tp / (tp + fp))
+        r_val = 1.0 if (tp + fn) == 0 else float(tp / (tp + fn))
+        i_val = 1.0 if (tp + fp + fn) == 0 else float(tp / (tp + fp + fn))
+        if skip_hd:
+            h_val = float('nan')
+        elif not pm.any() and not rm.any():
+            h_val = 0.0
+        elif not pm.any() or not rm.any():
+            h_val = diag
+        else:
+            h_val = float(hausdorff_distance(pm, rm))
+        per_class[name] = {'DICE': d_val, 'Precision': p_val, 'Recall': r_val, 'IoU': i_val, 'HD': h_val}
+        dice_s.append(d_val); prec_s.append(p_val); rec_s.append(r_val); iou_s.append(i_val); hd_s.append(h_val)
+    return {
+        'DICE': float(np.mean(dice_s)),
+        'Precision': float(np.mean(prec_s)),
+        'Recall': float(np.mean(rec_s)),
+        'IoU': float(np.mean(iou_s)),
+        'HD': float(np.nanmean(hd_s)) if not np.all(np.isnan(hd_s)) else 0.0,
+        'per_class': per_class,
+    }
+
+
 def load_2d_modality(path: str, is_seg: bool, patient_stats: dict = None, mod_index: int = 0,
                      args: dict = None) -> np.ndarray:
+    if is_seg and args is not None and is_multilabel_seg(args):
+        return load_multilabel_seg_modality(path, args=args)
     """
     Load a 2D modality from disk. Returns a float32 (H, W) array.
     For intensity images: min-max normalised to [0, 1] using patient_stats if provided,
@@ -1290,10 +1560,12 @@ def log_metrics(args, metrics, epoch, df=None, split='train', tb_writer=None):
     """
     modality_keys = sorted({key for entry in metrics for key in entry
                             if re.match(r'^[A-Z0-9_]+_(?:PSNR|SSIM|LPIPS)$', key)})
+    biomarker_dice_keys = sorted({key for entry in metrics for key in entry
+                                  if re.match(r'^[A-Z0-9_]+_DICE$', key)})
     has_prefixed_recon = len(modality_keys) > 0
     metrics_keys = [] if has_prefixed_recon else ['PSNR', 'SSIM', 'LPIPS']
     metrics_keys += modality_keys
-    metrics_keys += ['DICE', 'Precision', 'Recall', 'IoU', 'HD', 'LOSS']
+    metrics_keys += ['DICE', 'Precision', 'Recall', 'IoU', 'HD'] + biomarker_dice_keys + ['LOSS']
 
     primary_mod = primary_reconstruction_modality(args)
     seg_mods = [segmentation_modality(args)] if segmentation_modality(args) is not None else []
@@ -1329,17 +1601,17 @@ def log_metrics(args, metrics, epoch, df=None, split='train', tb_writer=None):
             label = metric_key
             summary_parts.append(f"{label}={m_mean:.3f}±{m_std:.3f}")
 
-            if args['logging']:
-                wandb_payload[tag] = m_mean
+            # if args['logging']:
+            #    wandb_payload[tag] = m_mean
             if tb_writer is not None:
                 tb_writer.add_scalar(tag, m_mean, epoch)
 
     if summary_parts:
         print(f"[{split} ep={epoch}] " + " | ".join(summary_parts))
 
-    if args['logging'] and wandb_payload:
-        wandb_payload[f"{split}/epoch"] = epoch
-        wd.log(wandb_payload)  # one batched call (no explicit step; see log_loss note)
+    # if args['logging'] and wandb_payload:
+        # wandb_payload[f"{split}/epoch"] = epoch
+        # wd.log(wandb_payload)  # one batched call (no explicit step; see log_loss note)
     if tb_writer is not None:
         tb_writer.flush()
 
@@ -1363,17 +1635,17 @@ def log_loss(loss, epoch, split, log=True, tb_writer=None, global_step=None):
     # for single-modality runs loss['sr_faf'] is identical to loss['sr'].
     log_sr_subkeys = sr_subkeys if len(sr_subkeys) > 1 else []
 
-    if log:
-        payload = {f"{split}/epoch": epoch}
-        if 'total' in loss: payload[f"{split}/loss"] = _val(loss['total'])
-        if 'sr' in loss:    payload[f"{split}/loss_sr"] = _val(loss['sr'])
-        if 'seg' in loss:   payload[f"{split}/loss_seg"] = _val(loss['seg'])
-        for k in ['tf_rot', 'tf_trans', 'tf_scale', 'tf']:
-            if k in loss:
-                payload[f"{split}/loss_{k}"] = _val(loss[k])
-        for key in log_sr_subkeys:
-            payload[f'{split}/loss_{key}'] = _val(loss[key])
-        wd.log(payload)
+    # if log:
+    #    payload = {f"{split}/epoch": epoch}
+    #    if 'total' in loss: payload[f"{split}/loss"] = _val(loss['total'])
+    #    if 'sr' in loss:    payload[f"{split}/loss_sr"] = _val(loss['sr'])
+    #    if 'seg' in loss:   payload[f"{split}/loss_seg"] = _val(loss['seg'])
+    #    for k in ['tf_rot', 'tf_trans', 'tf_scale', 'tf']:
+    #        if k in loss:
+    #            payload[f"{split}/loss_{k}"] = _val(loss[k])
+    #    for key in log_sr_subkeys:
+    #        payload[f'{split}/loss_{key}'] = _val(loss[key])
+        # wd.log(payload)
     # Log to TensorBoard
     if tb_writer is not None:
         keys = ['total', 'sr', 'seg', 'tf', 'tf_rot', 'tf_trans', 'tf_scale'] + log_sr_subkeys
@@ -1385,9 +1657,10 @@ def log_loss(loss, epoch, split, log=True, tb_writer=None, global_step=None):
 
 def normalize_intensities(values, norm_type, has_seg=True, reconstruction_indices=None):
     """Normalise reconstruction channels independently, leaving segmentation targets unchanged."""
-    values = np.clip(values, 0, None)
+    values = values.copy()
     if reconstruction_indices is None:
         reconstruction_indices = list(range(values.shape[-1] - 1 if has_seg else values.shape[-1]))
+    values[..., reconstruction_indices] = np.clip(values[..., reconstruction_indices], 0, None)
     if norm_type == 'minmax':
         values_mod = values[..., reconstruction_indices]
         v_min, v_max = values_mod.min(axis=0), values_mod.max(axis=0)

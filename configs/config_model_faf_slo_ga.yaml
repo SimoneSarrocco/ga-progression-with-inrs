@@ -7,6 +7,9 @@ output_dir: ./runs/faf_slo_ga
 wandb_entity:
 project_name: GAP-INR
 config_data: faf_slo_ga_twovar_wktemporal_512
+tensorboard:
+  clean_mode: true
+  compare_dir: ./runs/tb_compare
 
 # --------- Device ---------
 device: cuda
@@ -26,10 +29,9 @@ load_model:
   path: ""
   epoch: 1
 
-# --------- Data augmentation ---------
+# --------- Data augmentation (Default Paper Setup: disabled) ---------
 data_augmentation:
   activate: false
-  # Shared spatial transforms preserve FAF/SLO/GA alignment; noise affects reconstruction images only.
   mode: 'stochastic'
   augment_translation:
     p: 0.3
@@ -65,6 +67,10 @@ optimizer:
   batch_by_eye: false
   val_early_stopping:
     activate: true
+    per_eye: false
+    visit_level_val: false
+    nested_refit: false
+    holdout_pixel_frac: 0.10
     patience: 10
     min_delta: 0.0
   scheduler:
@@ -135,6 +141,9 @@ model_gen:
 # --------- Validation ---------
 validation:
   activate: true
+  selection_metric: 'loss'
+  min_best_epoch: 10
+  save_periodic_checkpoints: false
   train_eval_every: 1
   log_images_every: 5
   holdout_strategy: 'last'
